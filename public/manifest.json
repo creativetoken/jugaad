@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "Open Browser Agent",
+  "version": "0.1.0",
+  "description": "Model-agnostic AI browser agent",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAueHh6xTI+ctVasCAWhb39bc/C8IWgjMlShVZMMCGRo0AigDw3xGrxp/MzShXWArPE70QKS9DghUy1gCPQMDI6p6aVbs27nRtPVnFTOQM6fstmTy3tHGEvR0Th+RU123kND7eikXWjjPeVAIbMIhkn3qPI12+BGbI+zC6Pfpq71CfpCEEhGh3iHpXnyISxN76DXyxELstN3Z0TsRdrLLV46LCvy5hQxOKiXjWMhO4uGtCdQl3up3iZdtsyMwVoPdQInb27TVYUYnsZaCOxBysj0tvfNnSALaGIXlP4pb/3KxO7Ds/6Mffhd8V/+h2nuLRpelUBZKBPcOJouZDdh7ihwIDAQAB",
+  "externally_connectable": {
+    "matches": ["http://127.0.0.1/*"]
+  },
+  "permissions": [
+    "sidePanel",
+    "activeTab",
+    "tabs",
+    "scripting",
+    "storage",
+    "debugger",
+    "tabGroups",
+    "webNavigation",
+    "cookies",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Open agent"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ]
+}

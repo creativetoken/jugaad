@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.map
+
+daemon/profiles/
+daemon/daemon
+daemon/daemon.exe
+daemon/*.log
+
+.DS_Store
