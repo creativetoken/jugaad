@@ -223,10 +223,38 @@ func getSession(program string) (*session, bool) {
 	return s, ok
 }
 
+// seedDevMode pre-sets "Developer mode" in a brand-new profile's own Preferences file, before
+// Chrome ever launches against it. --load-extension loads the extension's files either way, but a
+// fresh profile otherwise starts in a state where chrome://extensions still requires a manual
+// Developer-mode toggle before the loaded extension is actually usable/pairable. Only touches a
+// profile that doesn't have a Preferences file yet — never overwrites one that's already run.
+func seedDevMode(profileDir string) error {
+	prefsPath := filepath.Join(profileDir, "Default", "Preferences")
+	if _, err := os.Stat(prefsPath); err == nil {
+		return nil // already initialized by a previous launch; don't touch it
+	}
+	if err := os.MkdirAll(filepath.Join(profileDir, "Default"), 0o755); err != nil {
+		return err
+	}
+	prefs := map[string]interface{}{
+		"extensions": map[string]interface{}{
+			"ui": map[string]interface{}{"developer_mode": true},
+		},
+	}
+	data, err := json.Marshal(prefs)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(prefsPath, data, 0o644)
+}
+
 func spawnChrome(program, profileDir string) (*exec.Cmd, error) {
 	chromePath, err := findChrome()
 	if err != nil {
 		return nil, err
+	}
+	if err := seedDevMode(profileDir); err != nil {
+		log.Printf("[%s] warning: could not pre-seed developer mode (%v) — you may need to enable it manually in chrome://extensions once", program, err)
 	}
 	pairURL := fmt.Sprintf("http://127.0.0.1:%d/pair?session=%s", port, program)
 	cmd := exec.Command(chromePath,
