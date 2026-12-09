@@ -8,7 +8,7 @@ Three pieces:
 |---|---|
 | **Extension** | A Chrome side panel where any OpenAI-compatible model (DeepSeek, Ollama, OpenRouter, etc.) drives your browser — clicks, fills forms, reads pages, takes screenshots. |
 | **Daemon** (`daemon/`) | A local Go service that spawns a real, visible Chrome window with the extension loaded, logs in with credentials you give it, and hands back the session. If a site throws a CAPTCHA or a 2FA code at it, the window just sits there waiting for you to finish it by hand. |
-| **CLI** (`cli/`) | A thin command-line client for the daemon's API, so you're not hand-writing curl commands. |
+| **CLI** (`cmd/jugaad/`) | A thin command-line client for the daemon's API, so you're not hand-writing curl commands. |
 
 ## Why
 
@@ -27,7 +27,7 @@ cd daemon && go build -o daemon .
 Then, from another terminal:
 
 ```bash
-cd cli && go build -o jugaad .
+go install github.com/creativetoken/jugaad/cmd/jugaad@latest
 ./jugaad login --program acme_h1 --url https://acme.example.com/login \
   --username test@example.com --password hunter2
 ```
@@ -148,6 +148,12 @@ curl -X POST http://127.0.0.1:8765/sessions/acme_h1/act -d '{
 
 ## CLI
 
+```bash
+go install github.com/creativetoken/jugaad/cmd/jugaad@latest
+```
+
+(or build locally: `cd cmd/jugaad && go build -o jugaad .`; cross-compile the same way as the daemon)
+
 `jugaad` is the same API above, without hand-writing curl:
 
 ```bash
@@ -180,7 +186,7 @@ src/
 daemon/
   main.go             the login daemon (Go, no runtime deps)
   profiles/           one Chrome profile per program, plus the one-time _golden profile
-cli/
+cmd/jugaad/
   main.go             jugaad — command-line client for the daemon's API
 ```
 
