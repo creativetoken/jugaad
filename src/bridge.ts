@@ -7,7 +7,7 @@ import { runAgent } from "./agent/loop";
 import { OpenAICompatProvider } from "./llm/openai";
 import type { Message, ProviderConfig } from "./llm/types";
 import { tools } from "./tools";
-import { getSettings } from "./tools/state";
+import { getSettings, saveSettings } from "./tools/state";
 import type { ToolContext, UI } from "./tools/types";
 
 interface PairInfo {
@@ -94,6 +94,15 @@ async function runTask(id: string, prompt: string, session: string, send: (msg: 
   }
 }
 
+// The daemon sends this once right after pairing, built from its own env vars, so a brand-new
+// profile (one the daemon just created under daemon/profiles/<program>/) never needs a manual
+// side-panel Settings visit. It's a convenience default, not a lock: opening Settings afterward and
+// saving still overrides it, same as before.
+async function applyConfig(cfg: ProviderConfig | undefined, vision: boolean | undefined) {
+  if (cfg?.baseUrl) await chrome.storage.local.set({ cfg });
+  if (vision !== undefined) await saveSettings({ vision });
+}
+
 export function connectBridge(info: PairInfo) {
   current = info;
   chrome.storage.session.set({ bridgePair: info });
@@ -109,6 +118,7 @@ export function connectBridge(info: PairInfo) {
     try { msg = JSON.parse(ev.data as string); } catch { return; }
     if (msg.type === "job") runJob(msg.id, msg.tool, msg.args, info.session, send);
     else if (msg.type === "task") runTask(msg.id, msg.prompt, info.session, send);
+    else if (msg.type === "configure") applyConfig(msg.cfg, msg.vision);
   };
   socket.onclose = () => { if (ws === socket) ws = undefined; };
   socket.onerror = () => {};

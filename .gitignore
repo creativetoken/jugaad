@@ -6,5 +6,7 @@ daemon/profiles/
 daemon/daemon
 daemon/daemon.exe
 daemon/*.log
+daemon/run.bat
+daemon/*.bat
 
 .DS_Store

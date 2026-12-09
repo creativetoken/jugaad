@@ -8,6 +8,11 @@
 // The window is left open on every outcome (including success) so a human can take over for a
 // CAPTCHA, then the caller can resume or export via the same program id.
 //
+// Set LLM_BASE_URL (and LLM_API_KEY, LLM_MODEL, LLM_VISION=true) and the daemon pushes that
+// provider config to the extension right after it pairs — a brand-new profile is then ready to use
+// immediately, with no manual side-panel Settings step. Leave LLM_BASE_URL unset to skip this and
+// configure each profile by hand instead.
+//
 // This is a local, single-operator tool. By default it binds to 127.0.0.1 only. Set BIND_ADDR to
 // 0.0.0.0 (or this machine's LAN IP) to reach it from other devices on your network — doing so
 // requires API_TOKEN to be set too (the daemon refuses to start otherwise), and every action route
@@ -50,6 +55,13 @@ var (
 	jobTimeout  = 90 * time.Second
 	taskTimeout = 5 * time.Minute
 	pairTimeout = 45 * time.Second
+
+	// Pushed to the extension right after it connects, so a brand-new profile never needs a manual
+	// side-panel Settings visit. Leave LLM_BASE_URL unset to skip this and keep the old manual flow.
+	llmBaseURL = os.Getenv("LLM_BASE_URL")
+	llmAPIKey  = os.Getenv("LLM_API_KEY")
+	llmModel   = os.Getenv("LLM_MODEL")
+	llmVision  = os.Getenv("LLM_VISION") == "true"
 )
 
 func isLoopbackAddr(addr string) bool {
@@ -679,6 +691,20 @@ func main() {
 		s.mu.Lock()
 		s.conn = conn
 		s.mu.Unlock()
+
+		if llmBaseURL != "" {
+			s.writeMu.Lock()
+			_ = conn.WriteJSON(map[string]interface{}{
+				"type": "configure",
+				"cfg": map[string]interface{}{
+					"baseUrl": llmBaseURL,
+					"apiKey":  llmAPIKey,
+					"model":   llmModel,
+				},
+				"vision": llmVision,
+			})
+			s.writeMu.Unlock()
+		}
 
 		for {
 			_, data, err := conn.ReadMessage()
