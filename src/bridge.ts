@@ -17,8 +17,13 @@ interface PairInfo {
 
 let ws: WebSocket | undefined;
 let current: PairInfo | undefined;
+// Set the instant a "configure" message arrives, cleared once it's written to storage. A job/task
+// immediately after pairing can otherwise race the daemon's auto-push and read storage before it
+// lands — this makes getProviderConfig wait for that specific write instead of guessing a delay.
+let configuring: Promise<void> | undefined;
 
 async function getProviderConfig(): Promise<ProviderConfig> {
+  if (configuring) await configuring;
   const cfg = (await chrome.storage.local.get("cfg")).cfg;
   if (!cfg?.baseUrl) throw new Error("No LLM provider configured. Open the side panel once and fill in Settings.");
   return cfg;
@@ -118,7 +123,7 @@ export function connectBridge(info: PairInfo) {
     try { msg = JSON.parse(ev.data as string); } catch { return; }
     if (msg.type === "job") runJob(msg.id, msg.tool, msg.args, info.session, send);
     else if (msg.type === "task") runTask(msg.id, msg.prompt, info.session, send);
-    else if (msg.type === "configure") applyConfig(msg.cfg, msg.vision);
+    else if (msg.type === "configure") configuring = applyConfig(msg.cfg, msg.vision).finally(() => { configuring = undefined; });
   };
   socket.onclose = () => { if (ws === socket) ws = undefined; };
   socket.onerror = () => {};

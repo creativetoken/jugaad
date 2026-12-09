@@ -693,8 +693,9 @@ func main() {
 		s.mu.Unlock()
 
 		if llmBaseURL != "" {
+			log.Printf("[%s] pushing LLM config to the extension (baseUrl=%s model=%q)", program, llmBaseURL, llmModel)
 			s.writeMu.Lock()
-			_ = conn.WriteJSON(map[string]interface{}{
+			if err := conn.WriteJSON(map[string]interface{}{
 				"type": "configure",
 				"cfg": map[string]interface{}{
 					"baseUrl": llmBaseURL,
@@ -702,7 +703,9 @@ func main() {
 					"model":   llmModel,
 				},
 				"vision": llmVision,
-			})
+			}); err != nil {
+				log.Printf("[%s] failed to push LLM config: %v", program, err)
+			}
 			s.writeMu.Unlock()
 		}
 
@@ -740,5 +743,10 @@ func main() {
 	addr := fmt.Sprintf("%s:%d", bindAddr, port)
 	log.Printf("Login-automation daemon on http://%s (extension dist: %s)", addr, extDistPath)
 	log.Printf("Profiles persist under %s — one per program, reused across calls and restarts.", profilesDir)
+	if llmBaseURL != "" {
+		log.Printf("Auto-configure on: new profiles will be pushed baseUrl=%s model=%q vision=%v", llmBaseURL, llmModel, llmVision)
+	} else {
+		log.Printf("Auto-configure off (LLM_BASE_URL not set): profiles need a manual side-panel Settings visit.")
+	}
 	log.Fatal(http.ListenAndServe(addr, mux))
 }
