@@ -111,8 +111,8 @@ Watch the startup log: it says whether `LLM_*` auto-configure picked up, and log
 | `POST /login` | `{program, url, username, password}` — logs in, auto-exports the session on success |
 | `POST /sessions/:program/resume` | `{session_id, email_otp \| sms_otp \| totp}` — continues a login that paused for a code |
 | `POST /sessions/:program/export` | Exports cookies/storage for an already-logged-in session |
-| `POST /sessions/:program/act` | `{tool, args}` — one exact tool call, no LLM involved |
-| `POST /sessions/:program/task` | `{prompt}` — a natural-language instruction; the model plans its own steps |
+| `POST /sessions/:program/act` | `{tool, args, close_after?}` — one exact tool call, no LLM involved |
+| `POST /sessions/:program/task` | `{prompt, close_after?}` — a natural-language instruction; the model plans its own steps |
 | `GET /sessions` / `GET /sessions/:program` | List or inspect sessions |
 | `DELETE /sessions/:program` | Closes the window (`?purge=true` also deletes the profile) |
 
@@ -121,6 +121,8 @@ Watch the startup log: it says whether `LLM_*` auto-configure picked up, and log
 A login response's `status` tells you what happened: `success` (cookies are already in the response), or `need_otp` / `need_email_link` / `challenge` — it's paused on the open Chrome window waiting for you, then resumable via `/resume`.
 
 `act` is for a known step, deterministic and fast. `task` costs a model call per step but handles pages you haven't scripted against — same tool-use loop the side panel runs, returning the full trace of tool calls, results, and any screenshots, not just a text summary.
+
+Both accept `close_after: true` to close the Chrome window once the call finishes — this kills the Chrome process itself (not just a tab), the same thing `DELETE /sessions/:program` does. The profile is kept, so the next call for that program starts fresh but still logged in. The extension's own `tabs_close` tool can only close tabs it opened itself; it has no way to close its own host window, which is why this is a daemon-side option rather than something you can ask the model to do.
 
 ### Example
 
@@ -154,7 +156,7 @@ jugaad resume --program acme_h1 --session-id auth_xxxxx --email-otp 123456
 jugaad export --program acme_h1
 
 jugaad act --program acme_h1 --tool navigate --args '{"url": "https://acme.example.com/account"}'
-jugaad task --program acme_h1 --prompt "go to the checkout page and list every request it makes"
+jugaad task --program acme_h1 --prompt "go to the checkout page and list every request it makes" --close-after
 
 jugaad sessions
 jugaad session --program acme_h1

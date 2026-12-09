@@ -66,8 +66,8 @@ Usage:
   jugaad login   --program NAME --url URL --username U --password P [options]
   jugaad resume  --program NAME --session-id ID [--email-otp CODE | --sms-otp CODE | --totp CODE]
   jugaad export  --program NAME
-  jugaad act     --program NAME --tool TOOL [--args '{"json":"..."}']
-  jugaad task    --program NAME --prompt "natural language instruction"
+  jugaad act     --program NAME --tool TOOL [--args '{"json":"..."}'] [--close-after]
+  jugaad task    --program NAME --prompt "natural language instruction" [--close-after]
   jugaad sessions
   jugaad session --program NAME
   jugaad stop    --program NAME [--purge]
@@ -168,6 +168,7 @@ func cmdAct(args []string) {
 	program := fs.String("program", "", "program/profile name (required)")
 	tool := fs.String("tool", "", "tool name, e.g. navigate, read_page, computer (required)")
 	argsJSON := fs.String("args", "{}", "tool arguments as a raw JSON object")
+	closeAfter := fs.Bool("close-after", false, "close the Chrome window once this call finishes")
 	fs.Parse(args)
 	requireAll(fs, map[string]string{"program": *program, "tool": *tool})
 
@@ -175,7 +176,11 @@ func cmdAct(args []string) {
 	if err := json.Unmarshal([]byte(*argsJSON), &toolArgs); err != nil {
 		fail("--args is not valid JSON: %v", err)
 	}
-	post("/sessions/"+*program+"/act", map[string]interface{}{"tool": *tool, "args": toolArgs})
+	body := map[string]interface{}{"tool": *tool, "args": toolArgs}
+	if *closeAfter {
+		body["close_after"] = true
+	}
+	post("/sessions/"+*program+"/act", body)
 }
 
 func cmdTask(args []string) {
@@ -183,9 +188,14 @@ func cmdTask(args []string) {
 	commonFlags(fs)
 	program := fs.String("program", "", "program/profile name (required)")
 	prompt := fs.String("prompt", "", "natural-language instruction (required)")
+	closeAfter := fs.Bool("close-after", false, "close the Chrome window once this call finishes")
 	fs.Parse(args)
 	requireAll(fs, map[string]string{"program": *program, "prompt": *prompt})
-	post("/sessions/"+*program+"/task", map[string]interface{}{"prompt": *prompt})
+	body := map[string]interface{}{"prompt": *prompt}
+	if *closeAfter {
+		body["close_after"] = true
+	}
+	post("/sessions/"+*program+"/task", body)
 }
 
 func cmdSessions(args []string) {

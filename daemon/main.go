@@ -669,12 +669,16 @@ func main() {
 			return
 		}
 		args, _ := body["args"].(map[string]interface{})
+		closeAfter, _ := body["close_after"].(bool)
 		s, err := getConnectedSession(program)
 		if err != nil {
 			writeJSON(w, 504, map[string]string{"error": err.Error()})
 			return
 		}
 		r2, err := sendJob(s, tool, args)
+		if closeAfter {
+			stopSession(program, false)
+		}
 		if err != nil {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
@@ -702,12 +706,16 @@ func main() {
 			writeJSON(w, 400, map[string]string{"error": "`prompt` is required, e.g. \"go to the checkout page and list every request it makes\""})
 			return
 		}
+		closeAfter, _ := body["close_after"].(bool)
 		s, err := getConnectedSession(program)
 		if err != nil {
 			writeJSON(w, 504, map[string]string{"error": err.Error()})
 			return
 		}
 		r2, err := sendTask(s, prompt)
+		if closeAfter {
+			stopSession(program, false)
+		}
 		if err != nil {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
