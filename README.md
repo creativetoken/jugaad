@@ -122,7 +122,7 @@ A login response's `status` tells you what happened: `success` (cookies are alre
 
 `act` is for a known step, deterministic and fast. `task` costs a model call per step but handles pages you haven't scripted against — same tool-use loop the side panel runs, returning the full trace of tool calls, results, and any screenshots, not just a text summary.
 
-Both accept `close_after: true` to close the Chrome window once the call finishes — this kills the Chrome process itself (not just a tab), the same thing `DELETE /sessions/:program` does. The profile is kept, so the next call for that program starts fresh but still logged in. The extension's own `tabs_close` tool can only close tabs it opened itself; it has no way to close its own host window, which is why this is a daemon-side option rather than something you can ask the model to do.
+Both accept `close_after: true` to close the Chrome window once the call finishes — this kills the Chrome process itself (not just a tab), the same thing `DELETE /sessions/:program` does. The profile is kept, so the next call for that program starts fresh but still logged in. The extension's own `tabs_close` tool can only close tabs it opened itself; it has no way to close its own host window (asking the model to "close the browser" in a prompt does nothing — it isn't a tool it has), which is why this is a daemon-side option rather than something you can ask the model to do. The response gets a `closed: true/false` field added whenever `close_after` was set, so you don't have to watch the screen to confirm it worked.
 
 ### Example
 

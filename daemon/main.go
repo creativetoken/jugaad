@@ -398,6 +398,22 @@ func stopSession(program string, purgeProfile bool) bool {
 	return true
 }
 
+// withClosed adds a "closed" field to an /act or /task result so close_after's effect is visible
+// in the response, instead of only being observable by watching the Chrome window disappear.
+// requested is only set when the caller actually asked for close_after; absent otherwise, so a
+// normal call's response shape doesn't change.
+func withClosed(result interface{}, requested, closed bool) interface{} {
+	if !requested {
+		return result
+	}
+	m, ok := result.(map[string]interface{})
+	if !ok {
+		m = map[string]interface{}{"result": result}
+	}
+	m["closed"] = closed
+	return m
+}
+
 func randomID() string {
 	b := make([]byte, 16)
 	rand.Read(b)
@@ -676,15 +692,16 @@ func main() {
 			return
 		}
 		r2, err := sendJob(s, tool, args)
+		closed := false
 		if closeAfter {
-			stopSession(program, false)
+			closed = stopSession(program, false)
 		}
 		if err != nil {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
 		}
 		if ok, _ := r2["ok"].(bool); ok {
-			writeJSON(w, 200, r2["result"])
+			writeJSON(w, 200, withClosed(r2["result"], closeAfter, closed))
 		} else {
 			writeJSON(w, 502, map[string]interface{}{"error": r2["error"]})
 		}
@@ -713,15 +730,16 @@ func main() {
 			return
 		}
 		r2, err := sendTask(s, prompt)
+		closed := false
 		if closeAfter {
-			stopSession(program, false)
+			closed = stopSession(program, false)
 		}
 		if err != nil {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
 		}
 		if ok, _ := r2["ok"].(bool); ok {
-			writeJSON(w, 200, r2["result"])
+			writeJSON(w, 200, withClosed(r2["result"], closeAfter, closed))
 		} else {
 			writeJSON(w, 502, map[string]interface{}{"error": r2["error"]})
 		}
