@@ -1,8 +1,11 @@
-// Lets a local daemon (outside the browser) drive this extension's tools directly, bypassing the
-// chat UI entirely. Paired from a plain http://127.0.0.1 page via externally_connectable, then talks
-// over a WebSocket the daemon serves. Used for unattended login automation (see daemon/).
+// Lets a local daemon (outside the browser) drive this extension directly, bypassing the chat UI
+// entirely. Paired from a plain http://127.0.0.1 page via externally_connectable, then talks over a
+// WebSocket the daemon serves. Two ways to drive it: a single named tool call ("job"), or a
+// natural-language instruction the model turns into its own sequence of tool calls ("task") — the
+// same agent loop the side panel uses. See daemon/.
+import { runAgent } from "./agent/loop";
 import { OpenAICompatProvider } from "./llm/openai";
-import type { ProviderConfig } from "./llm/types";
+import type { Message, ProviderConfig } from "./llm/types";
 import { tools } from "./tools";
 import { getSettings } from "./tools/state";
 import type { ToolContext, UI } from "./tools/types";
@@ -32,6 +35,8 @@ function headlessUi(send: (msg: unknown) => void, session: string): UI {
   };
 }
 
+// Direct, single named tool call — deterministic, no LLM involved beyond whatever the tool itself
+// uses internally (e.g. auth_login's own field-location calls).
 async function runJob(id: string, tool: string, args: any, session: string, send: (msg: unknown) => void) {
   try {
     const t = tools.find((x) => x.spec.name === tool);
@@ -52,6 +57,43 @@ async function runJob(id: string, tool: string, args: any, session: string, send
   }
 }
 
+// Natural-language task: the model decides which tools to call and in what order, exactly like the
+// side panel chat — just driven by the daemon's prompt instead of someone typing into the panel.
+// Runs to a final answer (or the step limit) and reports every tool call/result plus any
+// screenshots taken along the way, so a caller gets back data (network log, page text, images),
+// not just prose.
+async function runTask(id: string, prompt: string, session: string, send: (msg: unknown) => void) {
+  try {
+    const cfg = await getProviderConfig();
+    const vision = (await getSettings()).vision;
+    const steps: { type: string; tool?: string; args?: string; result?: string; text?: string }[] = [];
+    const images: { id: string; dataUrl: string }[] = [];
+    let imgCounter = 0;
+    const ui = headlessUi((msg) => {
+      send(msg);
+      if ((msg as any).type === "image") images.push({ id: `img_${++imgCounter}`, dataUrl: (msg as any).dataUrl });
+    }, session);
+    let finalText = "";
+    const history: Message[] = [];
+    await runAgent(
+      new OpenAICompatProvider(cfg),
+      history,
+      prompt,
+      {
+        onText: (t) => { finalText = t; steps.push({ type: "text", text: t }); },
+        onToolCall: (n, a) => steps.push({ type: "tool_call", tool: n, args: a }),
+        onToolResult: (n, r) => steps.push({ type: "tool_result", tool: n, result: r }),
+      },
+      ui,
+      vision,
+      new AbortController().signal,
+    );
+    send({ id, ok: true, result: { text: finalText, steps, images } });
+  } catch (e) {
+    send({ id, ok: false, error: (e as Error).message });
+  }
+}
+
 export function connectBridge(info: PairInfo) {
   current = info;
   chrome.storage.session.set({ bridgePair: info });
@@ -66,6 +108,7 @@ export function connectBridge(info: PairInfo) {
     let msg: any;
     try { msg = JSON.parse(ev.data as string); } catch { return; }
     if (msg.type === "job") runJob(msg.id, msg.tool, msg.args, info.session, send);
+    else if (msg.type === "task") runTask(msg.id, msg.prompt, info.session, send);
   };
   socket.onclose = () => { if (ws === socket) ws = undefined; };
   socket.onerror = () => {};

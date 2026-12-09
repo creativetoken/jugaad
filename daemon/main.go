@@ -8,10 +8,12 @@
 // The window is left open on every outcome (including success) so a human can take over for a
 // CAPTCHA, then the caller can resume or export via the same program id.
 //
-// This is a local, single-operator tool: it binds to 127.0.0.1 only, has no auth of its own, and
-// launching Chrome with a visible window + spawning child processes is inherent to what it does.
-// Do not expose this port beyond localhost. Single static binary — no runtime deps on the target
-// machine. Cross-compile for Windows from anywhere with:
+// This is a local, single-operator tool. By default it binds to 127.0.0.1 only. Set BIND_ADDR to
+// 0.0.0.0 (or this machine's LAN IP) to reach it from other devices on your network — doing so
+// requires API_TOKEN to be set too (the daemon refuses to start otherwise), and every action route
+// then requires "Authorization: Bearer <token>". /pair and /bridge stay loopback-only regardless,
+// since the Chrome this daemon drives always runs on the same machine as the daemon itself. Single
+// static binary — no runtime deps on the target machine. Cross-compile for Windows from anywhere with:
 //
 //	GOOS=windows GOARCH=amd64 go build -o daemon.exe .
 package main
@@ -22,6 +24,7 @@ import (
 	"io"
 	"log"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -39,12 +42,51 @@ import (
 const extensionID = "afjndenlifdggcgijceoknpabgaidcif"
 
 var (
-	port         = envInt("BRIDGE_PORT", 8765)
-	extDistPath  = resolveExtDistPath()
-	profilesDir  = resolvePath(os.Getenv("PROFILES_DIR"), filepath.Join(exeDir(), "profiles"))
-	jobTimeout   = 90 * time.Second
-	pairTimeout  = 45 * time.Second
+	port        = envInt("BRIDGE_PORT", 8765)
+	bindAddr    = resolvePath(os.Getenv("BIND_ADDR"), "127.0.0.1") // set to 0.0.0.0, or this machine's LAN IP, to reach it from other devices
+	apiToken    = os.Getenv("API_TOKEN")                           // required whenever bindAddr isn't loopback
+	extDistPath = resolveExtDistPath()
+	profilesDir = resolvePath(os.Getenv("PROFILES_DIR"), filepath.Join(exeDir(), "profiles"))
+	jobTimeout  = 90 * time.Second
+	taskTimeout = 5 * time.Minute
+	pairTimeout = 45 * time.Second
 )
+
+func isLoopbackAddr(addr string) bool {
+	if addr == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(addr)
+	return ip != nil && ip.IsLoopback()
+}
+
+// isLoopbackRemote reports whether the request's own connection came from this machine. /pair and
+// /bridge must only ever be reached by Chrome processes this daemon itself spawned, which always
+// run on the same machine it does — so these two stay loopback-only no matter what bindAddr is.
+func isLoopbackRemote(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// requireAuth gates the action/data routes with a bearer token when one is configured. When
+// bindAddr is non-loopback, main() refuses to start without apiToken set, so in practice this is
+// always enforced for anything reachable off-machine.
+func requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if apiToken != "" {
+			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if got == "" || got != apiToken {
+				writeJSON(w, 401, map[string]string{"error": "missing or invalid Authorization: Bearer <token>"})
+				return
+			}
+		}
+		next(w, r)
+	}
+}
 
 func envInt(key string, def int) int {
 	if v := os.Getenv(key); v != "" {
@@ -230,7 +272,9 @@ func getConnectedSession(program string) (*session, error) {
 	return s, nil
 }
 
-func sendJob(s *session, tool string, args map[string]interface{}) (map[string]interface{}, error) {
+// sendMessage delivers any payload to the extension and waits for its id-matched reply, or times
+// out after `timeout`. `payload` must not already contain "id" — one is assigned here.
+func sendMessage(s *session, payload map[string]interface{}, timeout time.Duration) (map[string]interface{}, error) {
 	s.mu.Lock()
 	conn := s.conn
 	s.mu.Unlock()
@@ -238,6 +282,7 @@ func sendJob(s *session, tool string, args map[string]interface{}) (map[string]i
 		return nil, fmt.Errorf("extension is not connected (Chrome may have been closed, or the service worker hasn't reconnected yet — try again in a few seconds)")
 	}
 	id := randomID()
+	payload["id"] = id
 	ch := make(chan map[string]interface{}, 1)
 	pendingMu.Lock()
 	pendingJobs[id] = ch
@@ -248,9 +293,8 @@ func sendJob(s *session, tool string, args map[string]interface{}) (map[string]i
 		pendingMu.Unlock()
 	}()
 
-	msg := map[string]interface{}{"type": "job", "id": id, "tool": tool, "args": args}
 	s.writeMu.Lock()
-	err := conn.WriteJSON(msg)
+	err := conn.WriteJSON(payload)
 	s.writeMu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to send to extension: %w", err)
@@ -259,9 +303,19 @@ func sendJob(s *session, tool string, args map[string]interface{}) (map[string]i
 	select {
 	case r := <-ch:
 		return r, nil
-	case <-time.After(jobTimeout):
-		return nil, fmt.Errorf("tool %s timed out after %s", tool, jobTimeout)
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("timed out after %s", timeout)
 	}
+}
+
+func sendJob(s *session, tool string, args map[string]interface{}) (map[string]interface{}, error) {
+	return sendMessage(s, map[string]interface{}{"type": "job", "tool": tool, "args": args}, jobTimeout)
+}
+
+// sendTask runs a natural-language instruction through the model's own tool-use loop (same as the
+// side panel), which can take many steps — a much longer budget than a single tool call.
+func sendTask(s *session, prompt string) (map[string]interface{}, error) {
+	return sendMessage(s, map[string]interface{}{"type": "task", "prompt": prompt}, taskTimeout)
 }
 
 func stopSession(program string, purgeProfile bool) bool {
@@ -407,17 +461,30 @@ func main() {
 	if err := os.MkdirAll(profilesDir, 0o755); err != nil {
 		log.Fatal(err)
 	}
+	if !isLoopbackAddr(bindAddr) && apiToken == "" {
+		log.Fatal("BIND_ADDR is set to a non-local address but API_TOKEN is not set. Refusing to start: without a token, " +
+			"anyone who can reach this port can log into your accounts and drive this browser. Set API_TOKEN to a long random value.")
+	}
+	if !isLoopbackAddr(bindAddr) {
+		log.Printf("WARNING: listening on %s, not just this machine. Everything on your network that can reach port %d can call this API "+
+			"(with the token). It is still plain HTTP — credentials and the token travel unencrypted on your LAN. Do not forward this port "+
+			"through your router to the internet; use a VPN (e.g. Tailscale) if you need it reachable from outside your LAN.", bindAddr, port)
+	}
 
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /pair", func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRemote(r) {
+			http.Error(w, "forbidden: pairing is only ever done by Chrome on this machine", http.StatusForbidden)
+			return
+		}
 		s := r.URL.Query().Get("session")
 		wsURL := fmt.Sprintf("ws://127.0.0.1:%d/bridge?session=%s", port, s)
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprintf(w, pairPageTmpl, extensionID, wsURL, s)
 	})
 
-	mux.HandleFunc("GET /sessions", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /sessions", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		sessionsMu.Lock()
 		list := make([]map[string]interface{}, 0, len(sessions))
 		for program, s := range sessions {
@@ -427,9 +494,9 @@ func main() {
 		}
 		sessionsMu.Unlock()
 		writeJSON(w, 200, list)
-	})
+	}))
 
-	mux.HandleFunc("GET /sessions/{program}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /sessions/{program}", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		program := r.PathValue("program")
 		s, ok := getSession(program)
 		if !ok {
@@ -437,9 +504,9 @@ func main() {
 			return
 		}
 		writeJSON(w, 200, map[string]interface{}{"program": program, "connected": s.connected(), "createdAt": s.createdAt, "profileDir": s.profileDir})
-	})
+	}))
 
-	mux.HandleFunc("DELETE /sessions/{program}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("DELETE /sessions/{program}", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		program := r.PathValue("program")
 		purge := r.URL.Query().Get("purge") == "true"
 		ok := stopSession(program, purge)
@@ -448,9 +515,9 @@ func main() {
 			code = 200
 		}
 		writeJSON(w, code, map[string]interface{}{"stopped": ok, "profilePurged": ok && purge})
-	})
+	}))
 
-	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /login", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		body, err := readJSONBody(r)
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
@@ -477,9 +544,9 @@ func main() {
 		result := runLogin(s, body)
 		result["program"] = program
 		writeJSON(w, 200, result)
-	})
+	}))
 
-	mux.HandleFunc("POST /sessions/{program}/resume", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /sessions/{program}/resume", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		program := r.PathValue("program")
 		body, err := readJSONBody(r)
 		if err != nil {
@@ -498,9 +565,9 @@ func main() {
 		result := runLogin(s, body)
 		result["program"] = program
 		writeJSON(w, 200, result)
-	})
+	}))
 
-	mux.HandleFunc("POST /sessions/{program}/export", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /sessions/{program}/export", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		program := r.PathValue("program")
 		s, ok := getSession(program)
 		if !ok {
@@ -526,9 +593,79 @@ func main() {
 		} else {
 			writeJSON(w, 502, map[string]interface{}{"error": r2["error"]})
 		}
-	})
+	}))
+
+	// POST /sessions/{program}/act — call one named tool directly (navigate, computer, read_page,
+	// read_network, find, form_input, ... any tool the extension has). No LLM in the loop; you give
+	// exact args, you get the exact tool result back. Good for "click this", "give me the network log".
+	mux.HandleFunc("POST /sessions/{program}/act", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		program := r.PathValue("program")
+		body, err := readJSONBody(r)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
+			return
+		}
+		tool, _ := body["tool"].(string)
+		if tool == "" {
+			writeJSON(w, 400, map[string]string{"error": "`tool` is required, e.g. \"navigate\", \"computer\", \"read_network\", \"find\""})
+			return
+		}
+		args, _ := body["args"].(map[string]interface{})
+		s, err := getConnectedSession(program)
+		if err != nil {
+			writeJSON(w, 504, map[string]string{"error": err.Error()})
+			return
+		}
+		r2, err := sendJob(s, tool, args)
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+		if ok, _ := r2["ok"].(bool); ok {
+			writeJSON(w, 200, r2["result"])
+		} else {
+			writeJSON(w, 502, map[string]interface{}{"error": r2["error"]})
+		}
+	}))
+
+	// POST /sessions/{program}/task — a natural-language instruction. The model decides which tools
+	// to call and in what order (navigate, click, read the page, pull network requests, ...), same
+	// as typing into the side panel. Returns the final answer plus every tool call/result and any
+	// screenshots taken along the way, so you get data back, not just prose.
+	mux.HandleFunc("POST /sessions/{program}/task", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		program := r.PathValue("program")
+		body, err := readJSONBody(r)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
+			return
+		}
+		prompt, _ := body["prompt"].(string)
+		if prompt == "" {
+			writeJSON(w, 400, map[string]string{"error": "`prompt` is required, e.g. \"go to the checkout page and list every request it makes\""})
+			return
+		}
+		s, err := getConnectedSession(program)
+		if err != nil {
+			writeJSON(w, 504, map[string]string{"error": err.Error()})
+			return
+		}
+		r2, err := sendTask(s, prompt)
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+		if ok, _ := r2["ok"].(bool); ok {
+			writeJSON(w, 200, r2["result"])
+		} else {
+			writeJSON(w, 502, map[string]interface{}{"error": r2["error"]})
+		}
+	}))
 
 	mux.HandleFunc("/bridge", func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRemote(r) {
+			http.Error(w, "forbidden: the extension's bridge connection must come from this machine", http.StatusForbidden)
+			return
+		}
 		program := r.URL.Query().Get("session")
 		s, ok := getSession(program)
 		if !ok {
@@ -574,7 +711,7 @@ func main() {
 		s.mu.Unlock()
 	})
 
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := fmt.Sprintf("%s:%d", bindAddr, port)
 	log.Printf("Login-automation daemon on http://%s (extension dist: %s)", addr, extDistPath)
 	log.Printf("Profiles persist under %s — one per program, reused across calls and restarts.", profilesDir)
 	log.Fatal(http.ListenAndServe(addr, mux))
