@@ -9,4 +9,7 @@ daemon/*.log
 daemon/run.bat
 daemon/*.bat
 
+cli/jugaad
+cli/jugaad.exe
+
 .DS_Store

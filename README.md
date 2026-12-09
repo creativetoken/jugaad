@@ -159,6 +159,32 @@ This is still plain HTTP, no TLS — fine on a trusted LAN, not fine on anything
 - **Chrome single-instance absorption**: launching Chrome with a new profile while another Chrome process is already running can get silently merged into that existing window, with every flag (`--user-data-dir`, `--load-extension`, everything) dropped. If a brand-new program's pairing times out, fully quit Chrome first (Task Manager → Details → End Task every `chrome.exe`) and try again. Check `chrome://version`'s "Command Line" and "Profile Path" if you want to confirm what actually happened.
 - **PowerShell execution policy** blocking `npm install`: either run commands in `cmd.exe` instead, or `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 
+## CLI
+
+`cli/` is a thin command-line client for the daemon's HTTP API — it doesn't touch Chrome or profiles itself, just talks to an already-running daemon so you're not hand-typing curl commands.
+
+```
+cd cli
+go build -o jugaad .
+```
+
+(cross-compile the same way as the daemon: `GOOS=windows GOARCH=amd64 go build -o jugaad.exe .`)
+
+```
+jugaad login --program uniqlo_h1 --url https://www.uniqlo.com/uk/en/member --username test@example.com --password hunter2
+jugaad resume --program uniqlo_h1 --session-id auth_xxxxx --email-otp 123456
+jugaad export --program uniqlo_h1
+
+jugaad act --program mytest --tool navigate --args '{"url": "https://example.com"}'
+jugaad task --program mytest --prompt "go to the checkout page and list every request it makes"
+
+jugaad sessions
+jugaad session --program mytest
+jugaad stop --program mytest --purge
+```
+
+`--base`/`JUGAAD_BASE_URL` and `--token`/`JUGAAD_TOKEN` point it at a remote daemon over your LAN, same as the `Authorization` header you'd add to curl. Every response is pretty-printed JSON, and the exit code is non-zero on any 4xx/5xx — so it's usable in scripts, not just interactively. `jugaad` (no args) or `jugaad --help` prints the full command list.
+
 ## How the daemon talks to the extension
 
 The extension's ID is pinned (there's a `key` in `manifest.json`) so it's addressable from a plain webpage. When the daemon launches Chrome, the first tab it opens is a tiny local page that calls `chrome.runtime.sendMessage` straight at that extension ID — that's allowed because of `externally_connectable` in the manifest. The extension responds by opening a WebSocket back to the daemon, and from then on the daemon just sends it tool calls (`auth_login`, `auth_export_session`, or any other tool by name via `/act`/`/task`) and gets results back. None of this goes through the chat UI — it's a direct call into the same tool code the chat agent uses, optionally also through the same LLM tool-use loop for `/task`.
@@ -176,6 +202,8 @@ src/
 daemon/
   main.go             the login daemon (Go, no runtime deps)
   profiles/           one Chrome profile per program, plus the one-time _golden profile
+cli/
+  main.go             jugaad — command-line client for the daemon's HTTP API
 ```
 
 ## Known rough edges
