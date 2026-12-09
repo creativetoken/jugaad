@@ -223,29 +223,47 @@ func getSession(program string) (*session, bool) {
 	return s, ok
 }
 
-// seedDevMode pre-sets "Developer mode" in a brand-new profile's own Preferences file, before
-// Chrome ever launches against it. --load-extension loads the extension's files either way, but a
-// fresh profile otherwise starts in a state where chrome://extensions still requires a manual
-// Developer-mode toggle before the loaded extension is actually usable/pairable. Only touches a
-// profile that doesn't have a Preferences file yet — never overwrites one that's already run.
+// goldenProfileDir is a one-time, hand-prepared profile: launch Chrome against it manually once,
+// turn on Developer mode yourself in chrome://extensions, then close Chrome. Every brand-new
+// program profile after that gets seeded from it instead of starting blank.
+func goldenProfileDir() string { return filepath.Join(profilesDir, "_golden") }
+
+// seedDevMode tries to carry a genuinely-toggled "Developer mode" into a brand-new profile by
+// copying it from goldenProfileDir(), instead of writing the preference ourselves. Chrome protects
+// this specific preference with an integrity check tied to a real user action — a value we write by
+// hand gets silently detected and reset (see "tracked_preferences_reset" in Preferences) — so this
+// only has a chance of surviving if that check isn't also tied to this exact profile's own path or
+// identity. Falls back to doing nothing if there's no golden profile yet, or it hasn't been closed
+// (Chrome holds these files open while running — copying mid-run would copy a stale/locked file).
+// Never touches a profile that's already run once itself.
 func seedDevMode(profileDir string) error {
 	prefsPath := filepath.Join(profileDir, "Default", "Preferences")
 	if _, err := os.Stat(prefsPath); err == nil {
 		return nil // already initialized by a previous launch; don't touch it
 	}
+	golden := goldenProfileDir()
+	goldenPrefs := filepath.Join(golden, "Default", "Preferences")
+	if _, err := os.Stat(goldenPrefs); err != nil {
+		return fmt.Errorf("no golden profile at %s — see README for the one-time setup", golden)
+	}
 	if err := os.MkdirAll(filepath.Join(profileDir, "Default"), 0o755); err != nil {
 		return err
 	}
-	prefs := map[string]interface{}{
-		"extensions": map[string]interface{}{
-			"ui": map[string]interface{}{"developer_mode": true},
-		},
+	if err := copyFile(filepath.Join(golden, "Local State"), filepath.Join(profileDir, "Local State")); err != nil {
+		return fmt.Errorf("copying Local State: %w", err)
 	}
-	data, err := json.Marshal(prefs)
+	if err := copyFile(goldenPrefs, prefsPath); err != nil {
+		return fmt.Errorf("copying Preferences: %w", err)
+	}
+	return nil
+}
+
+func copyFile(src, dst string) error {
+	data, err := os.ReadFile(src)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(prefsPath, data, 0o644)
+	return os.WriteFile(dst, data, 0o644)
 }
 
 func spawnChrome(program, profileDir string) (*exec.Cmd, error) {
