@@ -36,6 +36,8 @@ func main() {
 	switch cmd {
 	case "login":
 		cmdLogin(args)
+	case "signup":
+		cmdSignup(args)
 	case "resume":
 		cmdResume(args)
 	case "export":
@@ -64,6 +66,7 @@ func usage() {
 
 Usage:
   jugaad login   --program NAME --url URL --username U --password P [options]
+  jugaad signup  --program NAME --url URL --field email=E --field password=P [--field name=N ...]
   jugaad resume  --program NAME --session-id ID [--email-otp CODE | --sms-otp CODE | --totp CODE]
   jugaad export  --program NAME
   jugaad act     --program NAME --tool TOOL [--args '{"json":"..."}'] [--close-after]
@@ -79,6 +82,12 @@ Global, via flag or env:
 login options:
   --totp-secret SECRET        base32 TOTP seed, if the login needs it
   --no-export                 skip the automatic auth_export_session on success
+
+signup options:
+  --field KEY=VALUE           repeatable; email, password, name, first_name, last_name, username, phone,
+                              accept_terms=true (tick terms boxes), or any other value the form needs.
+                              Only given fields are filled; missing required ones come back as need_input.
+                              Resume a paused signup with "jugaad resume", like a login.
 
 act --args takes a raw JSON object. Examples:
   jugaad act --program mytest --tool navigate --args '{"url":"https://example.com"}'
@@ -126,6 +135,34 @@ func cmdLogin(args []string) {
 		body["auto_export"] = false
 	}
 	post("/login", body)
+}
+
+// fieldFlags collects repeated --field KEY=VALUE flags.
+type fieldFlags map[string]string
+
+func (f fieldFlags) String() string { return "" }
+func (f fieldFlags) Set(v string) error {
+	k, val, ok := strings.Cut(v, "=")
+	if !ok || strings.TrimSpace(k) == "" {
+		return fmt.Errorf("want KEY=VALUE, got %q", v)
+	}
+	f[strings.TrimSpace(k)] = val
+	return nil
+}
+
+func cmdSignup(args []string) {
+	fs := flag.NewFlagSet("signup", flag.ExitOnError)
+	commonFlags(fs)
+	program := fs.String("program", "", "program/profile name (required)")
+	url := fs.String("url", "", "sign-up page URL, or a page linking to it (required)")
+	fields := fieldFlags{}
+	fs.Var(fields, "field", "KEY=VALUE to fill, repeatable (email and password at least)")
+	fs.Parse(args)
+	requireAll(fs, map[string]string{"program": *program, "url": *url})
+	if fields["email"] == "" && fields["username"] == "" {
+		fail("give at least --field email=... or --field username=...")
+	}
+	post("/signup", map[string]interface{}{"program": *program, "url": *url, "fields": map[string]string(fields)})
 }
 
 func cmdResume(args []string) {

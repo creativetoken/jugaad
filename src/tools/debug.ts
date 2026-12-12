@@ -1,4 +1,4 @@
-import { tabState } from "./cdp";
+import { allTabStates, tabState, type NetEntry } from "./cdp";
 import { resolveTab } from "./target";
 import type { Tool } from "./types";
 import { clip, obj, TAB_ID } from "./util";
@@ -36,22 +36,54 @@ export const readConsole: Tool = {
 export const readNetwork: Tool = {
   spec: {
     name: "read_network_requests",
-    description: "List network requests (method, status, url) captured since the agent first touched this tab. Cleared on navigation. Filter with `urlPattern` (regex).",
+    description:
+      "List network requests (method, status, url) captured since the agent first touched this tab. Cleared on navigation. Filter with `urlPattern` (regex). " +
+      "With history=true, read every request since capture started, across navigations; with all_tabs=true, from every captured tab. " +
+      "With details=true, return a JSON array with each request's seq, tabId, request headers and body; pass after=<last seq seen> to read only newer ones.",
     parameters: obj({
       urlPattern: { type: "string" },
-      limit: { type: "number", description: "Default 100 (most recent)" },
+      limit: { type: "number", description: "Default 100 (most recent); with details, default 1000" },
       clear: { type: "boolean" },
+      history: { type: "boolean", description: "Include requests from earlier pages of this tab (not cleared on navigation)" },
+      all_tabs: { type: "boolean", description: "Read the history of every captured tab (implies history)" },
+      details: { type: "boolean", description: "JSON output with request headers and bodies" },
+      after: { type: "number", description: "Only requests with seq greater than this" },
+      max_chars: { type: "number", description: "Output cap, default 20000, at most 2000000" },
       tabId: TAB_ID,
     }),
   },
   async run(a, ctx) {
-    const tabId = await resolveTab(a, ctx, { guard: true, cdp: true });
-    const st = tabState(tabId)!;
     const ok = matcher(a.urlPattern);
-    const rows = [...st.network.values()].filter((n) => ok(n.url)).slice(-(a.limit ?? 100));
-    if (a.clear) st.network.clear();
+    const history = a.history || a.all_tabs;
+    let source: NetEntry[];
+    if (a.all_tabs) {
+      source = allTabStates().flatMap(([, st]) => st.history);
+      source.sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0));
+    } else {
+      const tabId = await resolveTab(a, ctx, { guard: true, cdp: true });
+      const st = tabState(tabId)!;
+      source = history ? st.history : [...st.network.values()];
+    }
+    const after = Number(a.after ?? 0);
+    const rows = source.filter((n) => ok(n.url) && (n.seq ?? 0) > after).slice(-(a.limit ?? (a.details ? 1000 : 100)));
+    if (a.clear) {
+      if (a.all_tabs) for (const [, st] of allTabStates()) { st.history.length = 0; st.network.clear(); }
+      else {
+        const st = tabState(await resolveTab(a, ctx, { guard: true, cdp: true }))!;
+        st.network.clear();
+        if (history) st.history.length = 0;
+      }
+    }
+    const cap = Math.min(Number(a.max_chars) || 20000, 2_000_000);
+    if (a.details) {
+      const out = rows.map((n) => ({
+        seq: n.seq, tabId: n.tabId, ts: n.ts, method: n.method, url: n.url, status: n.status, mime: n.mime, type: n.type,
+        error: n.error, headers: n.headers, postData: n.postData,
+      }));
+      return clip(JSON.stringify(out), cap);
+    }
     return rows.length
-      ? clip(rows.map((n) => `${n.method} ${n.status ?? (n.error ? "FAILED " + n.error : "pending")} ${n.url.slice(0, 200)}`).join("\n"), 20000)
+      ? clip(rows.map((n) => `${n.method} ${n.status ?? (n.error ? "FAILED " + n.error : "pending")} ${n.url.slice(0, 200)}`).join("\n"), cap)
       : "No matching requests.";
   },
 };
