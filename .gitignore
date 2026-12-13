@@ -5,6 +5,7 @@ dist/
 daemon/profiles/
 daemon/daemon
 daemon/daemon.exe
+daemon/browser-agent-login-daemon
 daemon/*.log
 daemon/run.bat
 daemon/*.bat

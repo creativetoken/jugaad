@@ -290,7 +290,12 @@ async function planSignup(tabId: number, ctx: ToolContext, keys: string[]): Prom
 export function findTotpSeed(text: string): string | undefined {
   const uri = /otpauth:\/\/totp\/[^\s"']*[?&]secret=([A-Z2-7]+)/i.exec(text);
   if (uri) return uri[1].toUpperCase();
-  const near = /(?:secret|setup key|manual(?:ly)? entry|enter this key|key)\W{0,40}((?:[A-Z2-7]{4}[ -]?){4,16})/i.exec(text);
+  // Deliberately not the bare word "key": an API key, license key or product key shown on a signup
+  // success page is also a 16+ char alnum run next to "key" and would otherwise be reported as a seed.
+  const near =
+    /(?:secret|setup key|manual(?:ly)? entry(?: key)?|enter this key|authenticator (?:key|secret)|2fa secret|totp secret)\W{0,40}((?:[A-Z2-7]{4}[ -]?){4,16})/i.exec(
+      text,
+    );
   if (!near) return undefined;
   const seed = near[1].replace(/[ -]/g, "").toUpperCase();
   return seed.length >= 16 && /\d/.test(seed) ? seed : undefined; // a run of plain words is not a seed
