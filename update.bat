@@ -51,7 +51,9 @@ goto :end
 :error
 echo.
 echo Build FAILED - see the error above.
+pause
 exit /b 1
 
 :end
 endlocal
+pause
