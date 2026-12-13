@@ -193,6 +193,13 @@ type session struct {
 	alive bool
 
 	writeMu sync.Mutex
+
+	// pending tracks this session's own in-flight sendMessage() calls, so that losing the connection
+	// (Chrome closed/killed/crashed) can resolve all of them immediately with a clear error instead of
+	// leaving each one to silently block out its own timeout. This is what makes "jugaad stop" (or any
+	// DELETE /sessions/{program}) a real cancel for a /task or /login still in flight on another call.
+	pendingMu sync.Mutex
+	pending   map[string]chan map[string]interface{}
 }
 
 func (s *session) connected() bool {
@@ -206,9 +213,6 @@ var (
 	sessionsMu sync.Mutex
 
 	programLocks sync.Map // program -> *sync.Mutex, serializes launch/reuse per program
-
-	pendingJobs = map[string]chan map[string]interface{}{}
-	pendingMu   sync.Mutex
 )
 
 // stepInfo is the most recent "step" event a running /task posted — a liveness signal for a caller
@@ -322,7 +326,7 @@ func getConnectedSession(program string) (*session, error) {
 		if err != nil {
 			return nil, err
 		}
-		s = &session{program: program, profileDir: profileDir, proc: proc, createdAt: time.Now(), alive: true}
+		s = &session{program: program, profileDir: profileDir, proc: proc, createdAt: time.Now(), alive: true, pending: map[string]chan map[string]interface{}{}}
 		sessionsMu.Lock()
 		sessions[program] = s
 		sessionsMu.Unlock()
@@ -357,13 +361,13 @@ func sendMessage(s *session, payload map[string]interface{}, timeout time.Durati
 	id := randomID()
 	payload["id"] = id
 	ch := make(chan map[string]interface{}, 1)
-	pendingMu.Lock()
-	pendingJobs[id] = ch
-	pendingMu.Unlock()
+	s.pendingMu.Lock()
+	s.pending[id] = ch
+	s.pendingMu.Unlock()
 	defer func() {
-		pendingMu.Lock()
-		delete(pendingJobs, id)
-		pendingMu.Unlock()
+		s.pendingMu.Lock()
+		delete(s.pending, id)
+		s.pendingMu.Unlock()
 	}()
 
 	s.writeMu.Lock()
@@ -910,67 +914,7 @@ func main() {
 		if err != nil {
 			return
 		}
-		s.mu.Lock()
-		s.conn = conn
-		s.mu.Unlock()
-
-		if llmBaseURL != "" {
-			log.Printf("[%s] pushing LLM config to the extension (baseUrl=%s model=%q)", program, llmBaseURL, llmModel)
-			s.writeMu.Lock()
-			if err := conn.WriteJSON(map[string]interface{}{
-				"type": "configure",
-				"cfg": map[string]interface{}{
-					"baseUrl": llmBaseURL,
-					"apiKey":  llmAPIKey,
-					"model":   llmModel,
-				},
-				"vision": llmVision,
-			}); err != nil {
-				log.Printf("[%s] failed to push LLM config: %v", program, err)
-			}
-			s.writeMu.Unlock()
-		}
-
-		for {
-			_, data, err := conn.ReadMessage()
-			if err != nil {
-				break
-			}
-			var msg map[string]interface{}
-			if json.Unmarshal(data, &msg) != nil {
-				continue
-			}
-			if t, _ := msg["type"].(string); t == "image" {
-				continue // forwarded for logging only; the Chrome window is already visible
-			}
-			if t, _ := msg["type"].(string); t == "step" {
-				tool, _ := msg["tool"].(string)
-				kind, _ := msg["kind"].(string)
-				lastStepMu.Lock()
-				lastStep[program] = stepInfo{Seq: lastStep[program].Seq + 1, Kind: kind, Tool: tool, At: time.Now()}
-				lastStepMu.Unlock()
-				continue
-			}
-			if id, ok := msg["id"].(string); ok {
-				pendingMu.Lock()
-				ch, ok2 := pendingJobs[id]
-				if ok2 {
-					delete(pendingJobs, id)
-				}
-				pendingMu.Unlock()
-				if ok2 {
-					lastStepMu.Lock()
-					delete(lastStep, program) // the job/task this belonged to is done; status shouldn't show stale progress
-					lastStepMu.Unlock()
-					ch <- msg
-				}
-			}
-		}
-		s.mu.Lock()
-		if s.conn == conn {
-			s.conn = nil
-		}
-		s.mu.Unlock()
+		handleBridgeConn(s, conn, program)
 	})
 
 	addr := fmt.Sprintf("%s:%d", bindAddr, port)
@@ -979,7 +923,96 @@ func main() {
 	if llmBaseURL != "" {
 		log.Printf("Auto-configure on: new profiles will be pushed baseUrl=%s model=%q vision=%v", llmBaseURL, llmModel, llmVision)
 	} else {
-		log.Printf("Auto-configure off (LLM_BASE_URL not set): profiles need a manual side-panel Settings visit.")
+		log.Printf("Auto-configure off: no LLM_* env vars set — each new profile needs its side-panel Settings filled in once.")
 	}
 	log.Fatal(http.ListenAndServe(addr, mux))
+}
+
+// handleBridgeConn owns one extension WebSocket connection end to end: registers it on the session,
+// pushes auto-configure, dispatches every incoming message (step/image/job-or-task result) until the
+// connection breaks, then — if this was still the session's active connection, not a stale one a
+// newer connection already replaced — cancels anything still waiting on it. Pulled out of the mux
+// handler above so it's callable directly from a test with a fake session and no real Chrome/extension.
+func handleBridgeConn(s *session, conn *websocket.Conn, program string) {
+	s.mu.Lock()
+	s.conn = conn
+	s.mu.Unlock()
+
+	if llmBaseURL != "" {
+		log.Printf("[%s] pushing LLM config to the extension (baseUrl=%s model=%q)", program, llmBaseURL, llmModel)
+		s.writeMu.Lock()
+		if err := conn.WriteJSON(map[string]interface{}{
+			"type": "configure",
+			"cfg": map[string]interface{}{
+				"baseUrl": llmBaseURL,
+				"apiKey":  llmAPIKey,
+				"model":   llmModel,
+			},
+			"vision": llmVision,
+		}); err != nil {
+			log.Printf("[%s] failed to push LLM config: %v", program, err)
+		}
+		s.writeMu.Unlock()
+	}
+
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		var msg map[string]interface{}
+		if json.Unmarshal(data, &msg) != nil {
+			continue
+		}
+		if t, _ := msg["type"].(string); t == "image" {
+			continue // forwarded for logging only; the Chrome window is already visible
+		}
+		if t, _ := msg["type"].(string); t == "step" {
+			tool, _ := msg["tool"].(string)
+			kind, _ := msg["kind"].(string)
+			lastStepMu.Lock()
+			lastStep[program] = stepInfo{Seq: lastStep[program].Seq + 1, Kind: kind, Tool: tool, At: time.Now()}
+			lastStepMu.Unlock()
+			continue
+		}
+		if id, ok := msg["id"].(string); ok {
+			s.pendingMu.Lock()
+			ch, ok2 := s.pending[id]
+			if ok2 {
+				delete(s.pending, id)
+			}
+			s.pendingMu.Unlock()
+			if ok2 {
+				lastStepMu.Lock()
+				delete(lastStep, program) // the job/task this belonged to is done; status shouldn't show stale progress
+				lastStepMu.Unlock()
+				ch <- msg
+			}
+		}
+	}
+	s.mu.Lock()
+	isCurrent := s.conn == conn
+	if isCurrent {
+		s.conn = nil
+	}
+	s.mu.Unlock()
+
+	// Unblock anything still waiting on this connection instead of leaving each one to silently
+	// block out its own timeout — this is what makes "jugaad stop" (or Chrome just closing/
+	// crashing on its own) act as a real cancel for a /task or /login another caller is still
+	// blocked on, rather than merely killing the browser out from under a caller who has no idea
+	// anything happened until their own timeout eventually fires. Only when this was genuinely
+	// still the active connection — isCurrent false means a newer one already reconnected in the
+	// gap, and its own in-flight calls (already in s.pending) must not be cancelled by this one.
+	if isCurrent {
+		s.pendingMu.Lock()
+		for id, ch := range s.pending {
+			delete(s.pending, id)
+			ch <- map[string]interface{}{"ok": false, "error": "session connection closed (Chrome was stopped, closed, or crashed) before this call finished"}
+		}
+		s.pendingMu.Unlock()
+		lastStepMu.Lock()
+		delete(lastStep, program)
+		lastStepMu.Unlock()
+	}
 }
