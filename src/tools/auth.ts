@@ -128,6 +128,37 @@ async function fillVisually(tabId: number, query: string, value: string, ctx: To
   return true;
 }
 
+/**
+ * Some sites show no "you're signed in" text anywhere on the page until the account/profile menu
+ * (the same icon used to open the login form) is clicked again — it only lives inside that closed
+ * dropdown (bambulab.com: "Log Out" appears only there). Try reopening it, vision-first same as the
+ * original entry-point search, before accepting that the generic loggedIn() heuristic really found nothing.
+ */
+async function reopenAccountMenu(tabId: number, ctx: ToolContext): Promise<void> {
+  const q = "the account/profile icon, avatar, or user menu button (the same one used to sign in)";
+  if (!(await clickVisually(tabId, q, ctx))) {
+    const found = await locate(tabId, q, ctx).catch(() => []);
+    if (found.length) await csOk(tabId, { type: "dom_click", ref: found[0].ref }).catch(() => {});
+  }
+  await sleep(400);
+}
+
+/** loggedIn(), retried once after reopenAccountMenu() if the first look says no. Returns the snapshot
+ * actually used, so callers that keep using `snap` afterward (for the failure excerpt) stay accurate. */
+async function isLoggedIn(
+  tabId: number,
+  ctx: ToolContext,
+  snap: string,
+  url: string,
+  successUrlPattern?: string,
+  successText?: string,
+): Promise<{ ok: boolean; snap: string }> {
+  if (loggedIn(snap, url, successUrlPattern, successText)) return { ok: true, snap };
+  await reopenAccountMenu(tabId, ctx);
+  const snap2 = await fullSnapshot(tabId, { filter: "all", maxChars: 20000 }).catch(() => snap);
+  return { ok: loggedIn(snap2, url, successUrlPattern, successText), snap: snap2 };
+}
+
 export const authLogin: Tool = {
   spec: {
     name: "auth_login",
@@ -236,7 +267,15 @@ export const authLogin: Tool = {
       }
 
       if (!filled) {
+        // There may be no form to find because we're already signed in — the account icon can open
+        // either a login form or an authenticated menu, and there's no way to know which in advance.
+        await reopenAccountMenu(tabId, ctx);
+        const snapNow = await fullSnapshot(tabId, { filter: "all", maxChars: 20000 }).catch(() => "");
         const tabNow = await chrome.tabs.get(tabId);
+        if (loggedIn(snapNow, tabNow.url || "", successUrlPattern, successText)) {
+          await audit({ host, action: "auth_login:success", detail: "already signed in" });
+          return `Status: success\nAlready signed in at ${tabNow.url} (no login form was needed).\nCall auth_export_session to retrieve cookies/tokens for the calling agent.`;
+        }
         return `Could not find a username/password form starting from ${a.url} (now at ${tabNow.url}). The site may use SSO or a multi-step flow — inspect with read_page and tell me how to proceed.`;
       }
       await submit(tabId, ctx);
@@ -261,9 +300,13 @@ export const authLogin: Tool = {
       };
     }
 
-    if (loggedIn(snap, tab.url || "", successUrlPattern, successText)) {
-      await audit({ host, action: "auth_login:success" });
-      return `Status: success\nLogged in at ${tab.url}.${scopeNote}\nCall auth_export_session to retrieve cookies/tokens for the calling agent.`;
+    {
+      const r = await isLoggedIn(tabId, ctx, snap, tab.url || "", successUrlPattern, successText);
+      snap = r.snap;
+      if (r.ok) {
+        await audit({ host, action: "auth_login:success" });
+        return `Status: success\nLogged in at ${tab.url}.${scopeNote}\nCall auth_export_session to retrieve cookies/tokens for the calling agent.`;
+      }
     }
 
     // Not yet logged in. Require corroborating page-text evidence before trusting an OTP field match — an
@@ -289,9 +332,13 @@ export const authLogin: Tool = {
       await submit(tabId, ctx);
       snap = await fullSnapshot(tabId, { filter: "all", maxChars: 20000 }).catch(() => "");
       const tab2 = await chrome.tabs.get(tabId);
-      if (loggedIn(snap, tab2.url || "", successUrlPattern, successText)) {
-        await audit({ host, action: "auth_login:success" });
-        return `Status: success\nLogged in at ${tab2.url}.${scopeNote}\nCall auth_export_session to retrieve cookies/tokens for the calling agent.`;
+      {
+        const r = await isLoggedIn(tabId, ctx, snap, tab2.url || "", successUrlPattern, successText);
+        snap = r.snap;
+        if (r.ok) {
+          await audit({ host, action: "auth_login:success" });
+          return `Status: success\nLogged in at ${tab2.url}.${scopeNote}\nCall auth_export_session to retrieve cookies/tokens for the calling agent.`;
+        }
       }
       await audit({ host, action: "auth_login:failed", detail: "otp rejected" });
       const images = await showHuman(tabId, ctx, "auth_login: code rejected or login still failed");
