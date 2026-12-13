@@ -131,25 +131,38 @@ export const authLogin: Tool = {
 
       if (!a.username || !a.password) return "Provide `username` and `password` to log in.";
 
+      // A located ref isn't necessarily a real field: the LLM can pick the wrong element on a page
+      // where the login form isn't open yet (e.g. a homepage whose form lives behind a modal). Treat
+      // a fill failure the same as "not found" rather than letting it throw past the retry below.
+      const tryFill = async (ref: string | undefined, value: unknown): Promise<boolean> => {
+        if (!ref) return false;
+        try {
+          await csOk(tabId, { type: "form_input", ref, value });
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
       let usernameRef = await findField(tabId, ctx, "username");
       let passwordRef = await findField(tabId, ctx, "password");
-      if (!usernameRef || !passwordRef) {
+      let filled = (await tryFill(usernameRef, a.username)) && (await tryFill(passwordRef, a.password));
+      if (!filled) {
         // `url` may be a homepage rather than the login form itself: follow the sign-in entry point once, then retry.
         const entry = await locate(tabId, "the sign in / log in / my account link or button that opens the login form", ctx).catch(() => []);
         if (entry.length) {
-          await csOk(tabId, { type: "dom_click", ref: entry[0].ref });
+          await csOk(tabId, { type: "dom_click", ref: entry[0].ref }).catch(() => {});
           await waitLoaded(tabId).catch(() => {});
           await sleep(500);
           usernameRef = await findField(tabId, ctx, "username");
           passwordRef = await findField(tabId, ctx, "password");
+          filled = (await tryFill(usernameRef, a.username)) && (await tryFill(passwordRef, a.password));
         }
       }
-      if (!usernameRef || !passwordRef) {
+      if (!filled) {
         const tabNow = await chrome.tabs.get(tabId);
         return `Could not find a username/password form starting from ${a.url} (now at ${tabNow.url}). The site may use SSO or a multi-step flow — inspect with read_page and tell me how to proceed.`;
       }
-      await csOk(tabId, { type: "form_input", ref: usernameRef, value: a.username });
-      await csOk(tabId, { type: "form_input", ref: passwordRef, value: a.password });
       await submit(tabId, ctx);
     }
 
@@ -290,7 +303,12 @@ async function planSignup(tabId: number, ctx: ToolContext, keys: string[]): Prom
 export function findTotpSeed(text: string): string | undefined {
   const uri = /otpauth:\/\/totp\/[^\s"']*[?&]secret=([A-Z2-7]+)/i.exec(text);
   if (uri) return uri[1].toUpperCase();
-  const near = /(?:secret|setup key|manual(?:ly)? entry|enter this key|key)\W{0,40}((?:[A-Z2-7]{4}[ -]?){4,16})/i.exec(text);
+  // Deliberately not the bare word "key": an API key, license key or product key shown on a signup
+  // success page is also a 16+ char alnum run next to "key" and would otherwise be reported as a seed.
+  const near =
+    /(?:secret|setup key|manual(?:ly)? entry(?: key)?|enter this key|authenticator (?:key|secret)|2fa secret|totp secret)\W{0,40}((?:[A-Z2-7]{4}[ -]?){4,16})/i.exec(
+      text,
+    );
   if (!near) return undefined;
   const seed = near[1].replace(/[ -]/g, "").toUpperCase();
   return seed.length >= 16 && /\d/.test(seed) ? seed : undefined; // a run of plain words is not a seed

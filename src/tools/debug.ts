@@ -9,6 +9,10 @@ const matcher = (p?: string) => {
   catch { return (s: string) => s.toLowerCase().includes(p.toLowerCase()); }
 };
 
+// `arr.slice(-0)` is `arr.slice(0)` (the whole array), so a caller-supplied `limit: 0` (meaning
+// "no rows") can't go through `slice(-n)` directly; this clamps instead of relying on unary negation.
+const takeLast = <T>(arr: T[], n: number): T[] => arr.slice(Math.max(0, arr.length - n));
+
 export const readConsole: Tool = {
   spec: {
     name: "read_console_messages",
@@ -27,7 +31,7 @@ export const readConsole: Tool = {
     const st = tabState(tabId)!;
     const ok = matcher(a.pattern);
     let rows = st.console.filter((e) => ok(e.text) && (!a.onlyErrors || e.level === "error"));
-    rows = rows.slice(-(a.limit ?? 100));
+    rows = takeLast(rows, a.limit ?? 100);
     if (a.clear) st.console.length = 0;
     return rows.length ? clip(rows.map((e) => `[${e.level}] ${e.text}`).join("\n"), 20000) : "No matching console messages.";
   },
@@ -56,20 +60,21 @@ export const readNetwork: Tool = {
     const ok = matcher(a.urlPattern);
     const history = a.history || a.all_tabs;
     let source: NetEntry[];
+    let tabId: number | undefined;
     if (a.all_tabs) {
       source = allTabStates().flatMap(([, st]) => st.history);
       source.sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0));
     } else {
-      const tabId = await resolveTab(a, ctx, { guard: true, cdp: true });
+      tabId = await resolveTab(a, ctx, { guard: true, cdp: true });
       const st = tabState(tabId)!;
       source = history ? st.history : [...st.network.values()];
     }
     const after = Number(a.after ?? 0);
-    const rows = source.filter((n) => ok(n.url) && (n.seq ?? 0) > after).slice(-(a.limit ?? (a.details ? 1000 : 100)));
+    const rows = takeLast(source.filter((n) => ok(n.url) && (n.seq ?? 0) > after), a.limit ?? (a.details ? 1000 : 100));
     if (a.clear) {
       if (a.all_tabs) for (const [, st] of allTabStates()) { st.history.length = 0; st.network.clear(); }
       else {
-        const st = tabState(await resolveTab(a, ctx, { guard: true, cdp: true }))!;
+        const st = tabState(tabId!)!;
         st.network.clear();
         if (history) st.history.length = 0;
       }

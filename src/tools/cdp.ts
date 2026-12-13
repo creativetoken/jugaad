@@ -37,6 +37,18 @@ export const allTabStates = () => [...states.entries()];
 
 const clipBody = (s?: string) => (s && s.length > BODY_CAP ? s.slice(0, BODY_CAP) + `…[truncated, ${s.length} bytes]` : s);
 
+// read_network_requests (debug.ts) exposes `headers`/`postData` for general app-mapping use. Credential
+// material doesn't belong in that general-purpose dump: callers who specifically need the auth header
+// already get it via the dedicated `authHeader` field (session.ts/auth.ts), captured separately below.
+const SENSITIVE_HEADER = /^(authorization|cookie|proxy-authorization|x-api-key|x-auth-token)$/i;
+const redactHeaders = (h: Record<string, string>): Record<string, string> => {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(h)) out[k] = SENSITIVE_HEADER.test(k) ? "[redacted]" : v;
+  return out;
+};
+const SENSITIVE_BODY_FIELD = /\b(password|passwd|pwd|secret|token|api[_-]?key)\b"?\s*[=:]\s*(?:"((?:[^"\\]|\\.)*)"|([^&\n,}]+))/gi;
+const redactBody = (s?: string) => s?.replace(SENSITIVE_BODY_FIELD, (m) => m.slice(0, m.search(/[=:]/) + 1) + "[redacted]");
+
 /** Chrome refuses debugger access to tabs hosting another extension's frame (password managers etc). */
 export const isExtErr = (e: unknown) => /different extension|Cannot access (a )?chrome/i.test(String((e as Error)?.message ?? e));
 
@@ -84,7 +96,7 @@ chrome.debugger.onEvent.addListener((src, method, p: any) => {
       const authHeader = h.Authorization ?? h.authorization;
       const entry: NetEntry = {
         url: p.request.url, method: p.request.method, type: p.type, authHeader,
-        seq: ++netSeq, tabId: src.tabId, ts: Date.now(), headers: h, postData: clipBody(p.request.postData),
+        seq: ++netSeq, tabId: src.tabId, ts: Date.now(), headers: redactHeaders(h), postData: redactBody(clipBody(p.request.postData)),
       };
       st.network.set(p.requestId, entry); // the same object, so responses update both views
       if (st.network.size > CAP) st.network.delete(st.network.keys().next().value!);
@@ -93,7 +105,7 @@ chrome.debugger.onEvent.addListener((src, method, p: any) => {
       if (p.request.hasPostData && !p.request.postData && src.tabId != null) {
         // Large or multipart bodies aren't inlined in the event: ask for them.
         send<{ postData: string }>(src.tabId, "Network.getRequestPostData", { requestId: p.requestId })
-          .then((r) => { entry.postData = clipBody(r.postData); })
+          .then((r) => { entry.postData = redactBody(clipBody(r.postData)); })
           .catch(() => {});
       }
       break;

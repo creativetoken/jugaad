@@ -428,6 +428,21 @@ var (
 	exportRe = regexp.MustCompile(`(?s)Full export.*?:\n(.*)$`)
 )
 
+// excerptMarker is where auth.ts appends a raw, unescaped dump of whatever the live page's text
+// contains. A page under test can put arbitrary text there, so none of the status-line regexes
+// above (or missingRe/totpRe below) may run against anything at or after this marker: otherwise a
+// page could forge its own "Status: success" or "totp_secret: ..." line and have it picked up as if
+// the tool itself had emitted it.
+const excerptMarker = "\n\nWhat the page actually shows (first lines):\n"
+
+// meta strips the untrusted page excerpt so only text the tool itself generated is pattern-matched.
+func meta(text string) string {
+	if i := strings.Index(text, excerptMarker); i >= 0 {
+		return text[:i]
+	}
+	return text
+}
+
 func runLogin(s *session, body map[string]interface{}) map[string]interface{} {
 	args := map[string]interface{}{}
 	for _, k := range []string{"url", "username", "password", "totp_secret", "email_otp", "sms_otp", "scope", "success_url_pattern", "success_text", "session_id"} {
@@ -444,9 +459,10 @@ func runLogin(s *session, body map[string]interface{}) map[string]interface{} {
 		return map[string]interface{}{"error": fmt.Sprintf("%v", r["error"])}
 	}
 	text := resultText(r["result"])
+	mt := meta(text)
 	out := map[string]interface{}{
-		"status":          firstMatch(statusRe, text),
-		"auth_session_id": firstMatch(sidRe, text),
+		"status":          firstMatch(statusRe, mt),
+		"auth_session_id": firstMatch(sidRe, mt),
 		"detail":          text,
 	}
 	autoExport := true
@@ -495,12 +511,13 @@ func runSignup(s *session, body map[string]interface{}) map[string]interface{} {
 		return map[string]interface{}{"error": fmt.Sprintf("%v", r["error"])}
 	}
 	text := resultText(r["result"])
+	mt := meta(text)
 	out := map[string]interface{}{
-		"status":          firstMatch(statusRe, text),
-		"auth_session_id": firstMatch(sidRe, text),
+		"status":          firstMatch(statusRe, mt),
+		"auth_session_id": firstMatch(sidRe, mt),
 		"detail":          text,
 	}
-	if m := firstMatch(missingRe, text); m != "" {
+	if m := firstMatch(missingRe, mt); m != "" {
 		var labels []string
 		for _, l := range strings.Split(m, ";") {
 			if l = strings.TrimSpace(l); l != "" {
@@ -509,7 +526,7 @@ func runSignup(s *session, body map[string]interface{}) map[string]interface{} {
 		}
 		out["fields"] = labels
 	}
-	if t := firstMatch(totpRe, text); t != "" {
+	if t := firstMatch(totpRe, mt); t != "" {
 		out["totp_secret"] = t
 	}
 	if out["status"] == "success" {
