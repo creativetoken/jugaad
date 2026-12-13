@@ -57,7 +57,9 @@ export async function exportSession(tabId: number, domains?: string[]): Promise<
   return { url: tab.url!, capturedAt: new Date().toISOString(), cookies, localStorage: storage.local ?? {}, sessionStorage: storage.session ?? {}, authHeader, cookieHeader, netscapeCookieFile };
 }
 
+/** No-op outside a window/document context (the background service worker, where every daemon/CLI call runs) — there's no DOM to click an <a> in, and no point throwing for a side effect the caller usually doesn't even know it asked for (save_files defaults to true). */
 export function download(filename: string, content: string, mime = "text/plain") {
+  if (typeof document === "undefined" || typeof URL.createObjectURL !== "function") return;
   const url = URL.createObjectURL(new Blob([content], { type: mime }));
   const a = document.createElement("a");
   a.href = url; a.download = filename; a.click();
