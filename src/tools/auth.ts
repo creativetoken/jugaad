@@ -154,6 +154,13 @@ async function isLoggedIn(
   successText?: string,
 ): Promise<{ ok: boolean; snap: string }> {
   if (loggedIn(snap, url, successUrlPattern, successText)) return { ok: true, snap };
+  // Never click around to "double check" while a legitimate pending state is already showing — an
+  // OTP/email-link prompt or a CAPTCHA is a real, fragile piece of UI, and reopenAccountMenu()'s blind
+  // click (hunting for an icon that may not even be reachable behind a modal) can land on its close
+  // button and destroy it, which is worse than just reporting "not logged in yet" accurately.
+  if (detectChallenge(snap) || CODE_LANGUAGE.test(snap) || EMAIL_LINK_LANGUAGE.test(snap)) {
+    return { ok: false, snap };
+  }
   await reopenAccountMenu(tabId, ctx);
   const snap2 = await fullSnapshot(tabId, { filter: "all", maxChars: 20000 }).catch(() => snap);
   return { ok: loggedIn(snap2, url, successUrlPattern, successText), snap: snap2 };
