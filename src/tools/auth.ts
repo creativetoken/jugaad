@@ -1,5 +1,5 @@
 import { audit } from "./audit";
-import { ensureAttached } from "./cdp";
+import { ensureAttached, captureViewport, click as cdpClick, viewportScale, typeText } from "./cdp";
 import { fullSnapshot, csOk } from "./page";
 import { locate } from "./perception";
 import { checkScope } from "./scope";
@@ -64,13 +64,68 @@ const EMAIL_LINK_LANGUAGE = /sent you (an|a) (email|link)|check your (email|inbo
  */
 async function showHuman(tabId: number, ctx: ToolContext, caption: string): Promise<{ id: string; dataUrl: string }[]> {
   try {
-    const { captureViewport } = await import("./cdp");
     const shot = await captureViewport(tabId);
     ctx.ui.image(shot.dataUrl, caption);
     return ctx.vision ? [{ id: `${newId()}_shot`, dataUrl: shot.dataUrl }] : [];
   } catch {
     return [];
   }
+}
+
+/**
+ * Locate a point on the page by taking a screenshot and asking the model directly — this is the only
+ * way to find a real click target that has no accessible name or role at all (a plain <div> with an
+ * SVG icon and a click handler, for example), which the accessibility-snapshot-based `locate()` in
+ * perception.ts cannot see. Used unconditionally in the login flow (not gated by ctx.vision, which
+ * only controls whether screenshots are kept in the *orchestrating* model's own context) — a model
+ * that genuinely can't take image input will just have this call fail, and callers fall back to the
+ * accessibility-based path.
+ */
+async function locateVisually(tabId: number, query: string, ctx: ToolContext): Promise<{ x: number; y: number } | undefined> {
+  try {
+    const shot = await captureViewport(tabId);
+    const res = await ctx.llm.chat(
+      [
+        {
+          role: "system",
+          content:
+            'You locate one UI element in a screenshot. Reply with ONLY a JSON object {"x":NUMBER,"y":NUMBER} giving the pixel coordinates of its center, in this image\'s own pixel dimensions. Reply {} if it is not visible.',
+        },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: `Find: ${query}` },
+            { type: "image_url", image_url: { url: shot.dataUrl } },
+          ],
+        },
+      ],
+      [],
+      ctx.signal,
+    );
+    const parsed = JSON.parse(/\{[\s\S]*\}/.exec(res.content ?? "")?.[0] ?? "{}");
+    if (typeof parsed.x !== "number" || typeof parsed.y !== "number") return undefined;
+    const { scale } = await viewportScale(tabId);
+    return { x: parsed.x / scale, y: parsed.y / scale };
+  } catch {
+    return undefined; // model has no vision, or the call failed — caller falls back to the accessibility path
+  }
+}
+
+async function clickVisually(tabId: number, query: string, ctx: ToolContext): Promise<boolean> {
+  const p = await locateVisually(tabId, query, ctx);
+  if (!p) return false;
+  await cdpClick(tabId, p.x, p.y);
+  return true;
+}
+
+/** Last-resort field fill with no ref at all: click the field by its visual location, then type into whatever got focus. */
+async function fillVisually(tabId: number, query: string, value: string, ctx: ToolContext): Promise<boolean> {
+  const p = await locateVisually(tabId, query, ctx);
+  if (!p) return false;
+  await cdpClick(tabId, p.x, p.y);
+  await sleep(150);
+  await typeText(tabId, value);
+  return true;
 }
 
 export const authLogin: Tool = {
@@ -144,21 +199,42 @@ export const authLogin: Tool = {
         }
       };
 
+      const entryQuery = "the sign in / log in / my account icon, link or button that opens the login form";
+      const reopenAndRetry = async () => {
+        await waitLoaded(tabId).catch(() => {});
+        await sleep(500);
+        usernameRef = await findField(tabId, ctx, "username");
+        passwordRef = await findField(tabId, ctx, "password");
+        return (await tryFill(usernameRef, a.username)) && (await tryFill(passwordRef, a.password));
+      };
+
       let usernameRef = await findField(tabId, ctx, "username");
       let passwordRef = await findField(tabId, ctx, "password");
       let filled = (await tryFill(usernameRef, a.username)) && (await tryFill(passwordRef, a.password));
+
+      // `url` may be a homepage rather than the login form itself (common when the trigger is an
+      // icon with no visible text, e.g. a plain account/person icon). Vision goes first, unconditionally:
+      // it's the only thing that can find a click target with no accessible name or role at all — the
+      // accessibility-snapshot-based locate() below is blind to those by construction, not by accident.
+      if (!filled && (await clickVisually(tabId, entryQuery, ctx))) filled = await reopenAndRetry();
+
       if (!filled) {
-        // `url` may be a homepage rather than the login form itself: follow the sign-in entry point once, then retry.
-        const entry = await locate(tabId, "the sign in / log in / my account link or button that opens the login form", ctx).catch(() => []);
+        const entry = await locate(tabId, entryQuery, ctx).catch(() => []);
         if (entry.length) {
           await csOk(tabId, { type: "dom_click", ref: entry[0].ref }).catch(() => {});
-          await waitLoaded(tabId).catch(() => {});
-          await sleep(500);
-          usernameRef = await findField(tabId, ctx, "username");
-          passwordRef = await findField(tabId, ctx, "password");
-          filled = (await tryFill(usernameRef, a.username)) && (await tryFill(passwordRef, a.password));
+          filled = await reopenAndRetry();
         }
       }
+
+      // Last resort: the form may genuinely be open but the fields themselves unreachable by ref
+      // (same kind of accessibility gap as the entry icon). Fill by screen position instead of DOM ref.
+      if (!filled) {
+        if (await fillVisually(tabId, "the email, username or phone number field to log in with", String(a.username), ctx)) {
+          await sleep(150);
+          filled = await fillVisually(tabId, "the password field", String(a.password), ctx);
+        }
+      }
+
       if (!filled) {
         const tabNow = await chrome.tabs.get(tabId);
         return `Could not find a username/password form starting from ${a.url} (now at ${tabNow.url}). The site may use SSO or a multi-step flow — inspect with read_page and tell me how to proceed.`;
