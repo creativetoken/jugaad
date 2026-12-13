@@ -117,9 +117,13 @@ Watch the startup log: it says whether `LLM_*` auto-configure picked up, and log
 | `GET /sessions` / `GET /sessions/:program` | List or inspect sessions |
 | `DELETE /sessions/:program` | Closes the window (`?purge=true` also deletes the profile) |
 
-`program` is a name you choose per target — it decides which Chrome profile gets reused. Same program next time reuses the same profile and, if still open, the same window. Different programs stay in separate profiles so sessions never bleed into each other.
+`program` is a name you choose per target — it decides which Chrome profile gets reused. Same program next time reuses the same profile and, if still open, the same window. Different programs stay in separate profiles so sessions never bleed into each other. This means `program` is really "one account", not "one target": testing a second account on the same site needs a second program name (`acme_h1_user2`, say) — reusing the first program's name with different credentials just hits the first account's now-logged-in state and fails to find a login form at all.
 
-A login response's `status` tells you what happened: `success` (cookies are already in the response), or `need_otp` / `need_email_link` / `challenge` — it's paused on the open Chrome window waiting for you, then resumable via `/resume`.
+A login response's `status` tells you what happened: `success` (cookies are already in the response), or `need_otp` / `need_email_link` / `challenge` — it's paused on the open Chrome window waiting for you, then resumable via `/resume`. Calling `/login` again on a profile that's already signed in is safe — it detects that (reopening the account menu to check, rather than taking "no login form" at face value) and reports `success` instead of a confusing "couldn't find a form" error.
+
+A paused login's `session_id` only lives in the extension's memory, which an idle Chrome service worker restart can wipe (see Known limitations) — if `/resume` says `Unknown or expired session_id`, that attempt is unrecoverable; call `/login` again from scratch for a new code rather than retrying `/resume`.
+
+A login call budgets up to 3 minutes internally (longer than every other `/act` tool call) — finding an unlabeled icon-only entry point can take several model/vision round-trips, each a real network call.
 
 A signup fills only the `fields` it's given; values are typed into the form and never sent to the model, which sees only their names. If the form requires something that wasn't given, nothing is submitted and the status is `need_input`, with the missing labels in `fields`: call `/signup` again with them added. Otherwise its statuses are the same as login's, and a paused signup resumes through the same `/resume`. If the site shows a TOTP seed during setup (an `otpauth://` link or a setup key), it comes back as `totp_secret`. A form that comes back after submitting (a validation error) is never resubmitted.
 
@@ -220,11 +224,12 @@ Two things it doesn't do for you: reload the extension at `chrome://extensions` 
 
 ## Known limitations
 
-- Chrome's MV3 service workers go idle and can get killed mid-task. There's a keepalive alarm, but it's not bulletproof — a timed-out daemon call is usually this; just retry.
-- Field detection for login forms is fully LLM-assisted (no regex guessing), which costs a few extra model calls per login and depends on the model being decent at reading a page.
+- Chrome's MV3 service workers go idle and can get killed mid-task. There's a keepalive alarm, but it's not bulletproof — a timed-out daemon call is usually this; just retry. If it happens between a paused login and `/resume`, the in-memory `session_id` is gone for good — a fresh `/login` is required, not a retried `/resume`.
+- Field detection for login forms is fully LLM-assisted (no regex guessing), which costs a few extra model calls per login and depends on the model being decent at reading a page. The entry point (the button/icon/link that opens the form) falls back to vision — a screenshot plus raw pixel coordinates — for triggers with no accessible name or role at all (a plain `<div>` wrapping an SVG icon, common on sites that never considered screen-reader users). This is unconditional, not gated behind a vision setting, since it's the only thing that can find such a trigger. It only ever clicks around to double-check while the page is in a genuinely ambiguous state — never while an OTP/email-link/CAPTCHA prompt is legitimately showing, since a stray click there (e.g. landing on the dialog's close button) can destroy it.
 - The `_golden` profile trick relies on observed Chrome behavior (the integrity check happened to survive a file copy in testing), not a documented guarantee. A future Chrome update could tie that check to something profile-specific and break it — if a new program's extension comes up disabled again after a Chrome update, this is the first thing to suspect.
 - `auth_login`'s CDP (`chrome.debugger`) attach is unconditional, even when console/network capture isn't needed — unnecessary automation footprint (a visible "started debugging this browser" notice, CDP-presence fingerprinting) worth knowing about against serious bot detection.
 - Single operator, one machine, local only — no multi-tenant anything.
+- An OTP code is single-use and short-lived (often under a minute). If `/resume` arrives too late, some sites give no error at all — the dialog just silently resets to a "request a new code" state. Treat a `success`/`failed` status as final either way; don't keep resubmitting the same code.
 
 ### Windows notes
 
