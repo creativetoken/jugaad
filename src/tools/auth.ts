@@ -283,7 +283,13 @@ export const authLogin: Tool = {
           await audit({ host, action: "auth_login:success", detail: "already signed in" });
           return `Status: success\nAlready signed in at ${tabNow.url} (no login form was needed).\nCall auth_export_session to retrieve cookies/tokens for the calling agent.`;
         }
-        return `Could not find a username/password form starting from ${a.url} (now at ${tabNow.url}). The site may use SSO or a multi-step flow — inspect with read_page and tell me how to proceed.`;
+        // Not an authenticated menu either — but reopening the icon may have surfaced an actual,
+        // fillable login form for the first time (earlier clicks can land on the wrong page entirely
+        // on sites with more than one icon that looks similar). One more real attempt before giving up.
+        filled = await reopenAndRetry();
+        if (!filled) {
+          return `Could not find a username/password form starting from ${a.url} (now at ${tabNow.url}). The site may use SSO or a multi-step flow — inspect with read_page and tell me how to proceed.`;
+        }
       }
       await submit(tabId, ctx);
     }
