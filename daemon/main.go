@@ -470,6 +470,63 @@ func runLogin(s *session, body map[string]interface{}) map[string]interface{} {
 	return out
 }
 
+var (
+	missingRe = regexp.MustCompile(`(?m)^missing:\s*(.+)$`)
+	totpRe    = regexp.MustCompile(`(?m)^totp_secret:\s*([A-Z2-7]+)\s*$`)
+)
+
+// signupTimeout is longer than jobTimeout: a sign-up reads the form with the model once per page.
+const signupTimeout = 4 * time.Minute
+
+// runSignup creates an account through auth_signup. Its statuses are login's plus need_input; a paused
+// signup resumes through /sessions/{program}/resume like a login.
+func runSignup(s *session, body map[string]interface{}) map[string]interface{} {
+	args := map[string]interface{}{}
+	for _, k := range []string{"url", "fields", "scope", "success_url_pattern", "success_text"} {
+		if v, ok := body[k]; ok {
+			args[k] = v
+		}
+	}
+	r, err := sendMessage(s, map[string]interface{}{"type": "job", "tool": "auth_signup", "args": args}, signupTimeout)
+	if err != nil {
+		return map[string]interface{}{"error": err.Error()}
+	}
+	if ok, _ := r["ok"].(bool); !ok {
+		return map[string]interface{}{"error": fmt.Sprintf("%v", r["error"])}
+	}
+	text := resultText(r["result"])
+	out := map[string]interface{}{
+		"status":          firstMatch(statusRe, text),
+		"auth_session_id": firstMatch(sidRe, text),
+		"detail":          text,
+	}
+	if m := firstMatch(missingRe, text); m != "" {
+		var labels []string
+		for _, l := range strings.Split(m, ";") {
+			if l = strings.TrimSpace(l); l != "" {
+				labels = append(labels, l)
+			}
+		}
+		out["fields"] = labels
+	}
+	if t := firstMatch(totpRe, text); t != "" {
+		out["totp_secret"] = t
+	}
+	if out["status"] == "success" {
+		if ex, err := sendJob(s, "auth_export_session", map[string]interface{}{"save_files": false}); err == nil {
+			if exOk, _ := ex["ok"].(bool); exOk {
+				if m := exportRe.FindStringSubmatch(resultText(ex["result"])); m != nil {
+					var parsed interface{}
+					if json.Unmarshal([]byte(m[1]), &parsed) == nil {
+						out["session"] = parsed
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
 func resultText(result interface{}) string {
 	switch v := result.(type) {
 	case string:
@@ -616,6 +673,42 @@ func main() {
 			return
 		}
 		result := runLogin(s, body)
+		result["program"] = program
+		writeJSON(w, 200, result)
+	}))
+
+	// POST /signup — create an account: {program, url, fields: {email, password, name?, username?, phone?, ...}}.
+	// Fills only the fields given; returns need_input with the missing labels when the form wants more.
+	mux.HandleFunc("POST /signup", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		body, err := readJSONBody(r)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
+			return
+		}
+		urlStr, _ := body["url"].(string)
+		fields, _ := body["fields"].(map[string]interface{})
+		if urlStr == "" || len(fields) == 0 {
+			writeJSON(w, 400, map[string]string{"error": "url and fields are required"})
+			return
+		}
+		if _, hasEmail := fields["email"]; !hasEmail {
+			if _, hasUser := fields["username"]; !hasUser {
+				writeJSON(w, 400, map[string]string{"error": "fields needs email or username"})
+				return
+			}
+		}
+		programRaw, _ := body["program"].(string)
+		program, err := slugify(programRaw)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		s, err := getConnectedSession(program)
+		if err != nil {
+			writeJSON(w, 504, map[string]string{"error": err.Error()})
+			return
+		}
+		result := runSignup(s, body)
 		result["program"] = program
 		writeJSON(w, 200, result)
 	}))

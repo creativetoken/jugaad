@@ -109,7 +109,8 @@ Watch the startup log: it says whether `LLM_*` auto-configure picked up, and log
 | Route | What it does |
 |---|---|
 | `POST /login` | `{program, url, username, password}` — logs in, auto-exports the session on success |
-| `POST /sessions/:program/resume` | `{session_id, email_otp \| sms_otp \| totp}` — continues a login that paused for a code |
+| `POST /signup` | `{program, url, fields: {email, password, name?, username?, phone?, accept_terms?, …}}` — creates an account, auto-exports the session on success |
+| `POST /sessions/:program/resume` | `{session_id, email_otp \| sms_otp \| totp}` — continues a login or signup that paused for a code |
 | `POST /sessions/:program/export` | Exports cookies/storage for an already-logged-in session |
 | `POST /sessions/:program/act` | `{tool, args, close_after?}` — one exact tool call, no LLM involved |
 | `POST /sessions/:program/task` | `{prompt, close_after?}` — a natural-language instruction; the model plans its own steps |
@@ -119,6 +120,10 @@ Watch the startup log: it says whether `LLM_*` auto-configure picked up, and log
 `program` is a name you choose per target — it decides which Chrome profile gets reused. Same program next time reuses the same profile and, if still open, the same window. Different programs stay in separate profiles so sessions never bleed into each other.
 
 A login response's `status` tells you what happened: `success` (cookies are already in the response), or `need_otp` / `need_email_link` / `challenge` — it's paused on the open Chrome window waiting for you, then resumable via `/resume`.
+
+A signup fills only the `fields` it's given; values are typed into the form and never sent to the model, which sees only their names. If the form requires something that wasn't given, nothing is submitted and the status is `need_input`, with the missing labels in `fields`: call `/signup` again with them added. Otherwise its statuses are the same as login's, and a paused signup resumes through the same `/resume`. If the site shows a TOTP seed during setup (an `otpauth://` link or a setup key), it comes back as `totp_secret`. A form that comes back after submitting (a validation error) is never resubmitted.
+
+`read_network_requests` takes `history: true` to read every request since capture started, kept across navigations; `all_tabs: true` to read all captured tabs; and `details: true` for JSON with each request's `seq`, request headers and body. Pass `after: <last seq>` to read only newer requests. Callers that map an app's API from a browsing session use these.
 
 `act` is for a known step, deterministic and fast. `task` costs a model call per step but handles pages you haven't scripted against — same tool-use loop the side panel runs, returning the full trace of tool calls, results, and any screenshots, not just a text summary.
 

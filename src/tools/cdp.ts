@@ -1,11 +1,19 @@
 import { blobToDataUrl, b64ToBytes } from "./util";
 
 export interface ConsoleEntry { level: string; text: string; ts: number }
-export interface NetEntry { url: string; method: string; type?: string; status?: number; mime?: string; error?: string; authHeader?: string }
-interface TabState { console: ConsoleEntry[]; network: Map<string, NetEntry> }
+export interface NetEntry {
+  url: string; method: string; type?: string; status?: number; mime?: string; error?: string; authHeader?: string;
+  seq?: number; tabId?: number; ts?: number; headers?: Record<string, string>; postData?: string;
+}
+// network: the current page's requests (cleared on navigation, as before). history: every request since the
+// debugger attached, kept across navigations, with request headers and bodies, for callers that map an app.
+interface TabState { console: ConsoleEntry[]; network: Map<string, NetEntry>; history: NetEntry[] }
 
 const states = new Map<number, TabState>();
 const CAP = 500;
+const HISTORY_CAP = 5000;
+const BODY_CAP = 64 * 1024;
+let netSeq = 0;
 
 export const send = <T = any>(tabId: number, method: string, params?: object): Promise<T> =>
   chrome.debugger.sendCommand({ tabId }, method, params) as Promise<T>;
@@ -18,11 +26,16 @@ export async function ensureAttached(tabId: number): Promise<void> {
     // Our own earlier session may still be attached (panel was reloaded): carry on.
     if (!/already attached/i.test((e as Error).message)) throw e;
   }
-  states.set(tabId, { console: [], network: new Map() });
+  states.set(tabId, { console: [], network: new Map(), history: [] });
   for (const d of ["Page", "Runtime", "Network", "Log"]) await send(tabId, `${d}.enable`).catch(() => {});
 }
 
 export const tabState = (tabId: number) => states.get(tabId);
+
+/** Every tab the debugger is attached to, for reading history across tabs. */
+export const allTabStates = () => [...states.entries()];
+
+const clipBody = (s?: string) => (s && s.length > BODY_CAP ? s.slice(0, BODY_CAP) + `…[truncated, ${s.length} bytes]` : s);
 
 /** Chrome refuses debugger access to tabs hosting another extension's frame (password managers etc). */
 export const isExtErr = (e: unknown) => /different extension|Cannot access (a )?chrome/i.test(String((e as Error)?.message ?? e));
@@ -69,8 +82,20 @@ chrome.debugger.onEvent.addListener((src, method, p: any) => {
     case "Network.requestWillBeSent": {
       const h = p.request.headers ?? {};
       const authHeader = h.Authorization ?? h.authorization;
-      st.network.set(p.requestId, { url: p.request.url, method: p.request.method, type: p.type, authHeader });
+      const entry: NetEntry = {
+        url: p.request.url, method: p.request.method, type: p.type, authHeader,
+        seq: ++netSeq, tabId: src.tabId, ts: Date.now(), headers: h, postData: clipBody(p.request.postData),
+      };
+      st.network.set(p.requestId, entry); // the same object, so responses update both views
       if (st.network.size > CAP) st.network.delete(st.network.keys().next().value!);
+      st.history.push(entry);
+      if (st.history.length > HISTORY_CAP) st.history.shift();
+      if (p.request.hasPostData && !p.request.postData && src.tabId != null) {
+        // Large or multipart bodies aren't inlined in the event: ask for them.
+        send<{ postData: string }>(src.tabId, "Network.getRequestPostData", { requestId: p.requestId })
+          .then((r) => { entry.postData = clipBody(r.postData); })
+          .catch(() => {});
+      }
       break;
     }
     case "Network.responseReceived": {
