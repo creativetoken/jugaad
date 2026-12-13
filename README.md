@@ -202,6 +202,22 @@ cmd/jugaad/
 - `auth_login` tries each credential exactly once. It never retries with variations on failure — that's deliberate, not a missing feature; a login tool that guesses at credentials is a different (and not supported) tool.
 - No TLS. Fine on a trusted LAN, not on anything public or shared. Never port-forward this to the internet.
 
+## Updating
+
+`update.sh` (macOS/Linux) / `update.bat` (Windows) pull the latest code and rebuild the extension, the daemon, and the CLI in one go:
+
+```
+./update.sh          # or update.bat on Windows
+```
+
+Pass `--restart` to also kill and relaunch an already-running daemon afterward (it uses `daemon/run.sh` / `daemon/run.bat` if one exists, so `LLM_*`/`BIND_ADDR`/`API_TOKEN` carry over — otherwise it falls back to the bare binary with defaults only):
+
+```
+./update.sh --restart
+```
+
+Two things it doesn't do for you: reload the extension at `chrome://extensions` (dist/ changing doesn't auto-reload a loaded-unpacked extension), and restart Chrome windows for sessions that were already running when the daemon restarted (those keep running, just untracked by the new daemon process until the next call for that program spawns a fresh one).
+
 ## Known limitations
 
 - Chrome's MV3 service workers go idle and can get killed mid-task. There's a keepalive alarm, but it's not bulletproof — a timed-out daemon call is usually this; just retry.
