@@ -211,6 +211,21 @@ var (
 	pendingMu   sync.Mutex
 )
 
+// stepInfo is the most recent "step" event a running /task posted — a liveness signal for a caller
+// polling GET /sessions/{program}/status while the long-running POST is still blocked, so it can
+// tell "still working" apart from "stuck" without touching the browser itself.
+type stepInfo struct {
+	Seq  int       `json:"seq"`
+	Kind string    `json:"kind"` // "tool_call" | "tool_result"
+	Tool string    `json:"tool"`
+	At   time.Time `json:"at"`
+}
+
+var (
+	lastStep   = map[string]stepInfo{} // program -> most recent step of its in-flight task, if any
+	lastStepMu sync.Mutex
+)
+
 func lockFor(program string) *sync.Mutex {
 	v, _ := programLocks.LoadOrStore(program, &sync.Mutex{})
 	return v.(*sync.Mutex)
@@ -659,6 +674,26 @@ func main() {
 		writeJSON(w, 200, map[string]interface{}{"program": program, "connected": s.connected(), "createdAt": s.createdAt, "profileDir": s.profileDir})
 	}))
 
+	// GET /sessions/{program}/status — a liveness check for a /task call that's still blocked:
+	// the most recent tool call/result it's posted, and how long ago. Safe to poll as often as you
+	// like (an in-memory lookup, no browser interaction), including from another terminal while the
+	// original POST /task is still in flight. "active": false just means no task has posted a step
+	// recently — a single tool call via /act doesn't post steps, so this is specifically for /task.
+	mux.HandleFunc("GET /sessions/{program}/status", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		program := r.PathValue("program")
+		lastStepMu.Lock()
+		info, ok := lastStep[program]
+		lastStepMu.Unlock()
+		if !ok {
+			writeJSON(w, 200, map[string]interface{}{"program": program, "active": false})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{
+			"program": program, "active": true, "seq": info.Seq, "kind": info.Kind, "tool": info.Tool,
+			"secondsAgo": time.Since(info.At).Seconds(),
+		})
+	}))
+
 	mux.HandleFunc("DELETE /sessions/{program}", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		program := r.PathValue("program")
 		purge := r.URL.Query().Get("purge") == "true"
@@ -908,6 +943,14 @@ func main() {
 			if t, _ := msg["type"].(string); t == "image" {
 				continue // forwarded for logging only; the Chrome window is already visible
 			}
+			if t, _ := msg["type"].(string); t == "step" {
+				tool, _ := msg["tool"].(string)
+				kind, _ := msg["kind"].(string)
+				lastStepMu.Lock()
+				lastStep[program] = stepInfo{Seq: lastStep[program].Seq + 1, Kind: kind, Tool: tool, At: time.Now()}
+				lastStepMu.Unlock()
+				continue
+			}
 			if id, ok := msg["id"].(string); ok {
 				pendingMu.Lock()
 				ch, ok2 := pendingJobs[id]
@@ -916,6 +959,9 @@ func main() {
 				}
 				pendingMu.Unlock()
 				if ok2 {
+					lastStepMu.Lock()
+					delete(lastStep, program) // the job/task this belonged to is done; status shouldn't show stale progress
+					lastStepMu.Unlock()
 					ch <- msg
 				}
 			}

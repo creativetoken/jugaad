@@ -115,6 +115,7 @@ Watch the startup log: it says whether `LLM_*` auto-configure picked up, and log
 | `POST /sessions/:program/act` | `{tool, args, close_after?}` — one exact tool call, no LLM involved |
 | `POST /sessions/:program/task` | `{prompt, close_after?}` — a natural-language instruction; the model plans its own steps |
 | `GET /sessions` / `GET /sessions/:program` | List or inspect sessions |
+| `GET /sessions/:program/status` | Poll a `/task` that's still blocked — most recent tool call, how long ago |
 | `DELETE /sessions/:program` | Closes the window (`?purge=true` also deletes the profile) |
 
 `program` is a name you choose per target — it decides which Chrome profile gets reused. Same program next time reuses the same profile and, if still open, the same window. Different programs stay in separate profiles so sessions never bleed into each other. This means `program` is really "one account", not "one target": testing a second account on the same site needs a second program name (`acme_h1_user2`, say) — reusing the first program's name with different credentials just hits the first account's now-logged-in state and fails to find a login form at all.
@@ -130,6 +131,8 @@ A signup fills only the `fields` it's given; values are typed into the form and 
 `read_network_requests` takes `history: true` to read every request since capture started, kept across navigations; `all_tabs: true` to read all captured tabs; and `details: true` for JSON with each request's `seq`, request headers and body. Pass `after: <last seq>` to read only newer requests. Callers that map an app's API from a browsing session use these.
 
 `act` is for a known step, deterministic and fast. `task` costs a model call per step but handles pages you haven't scripted against — same tool-use loop the side panel runs, returning the full trace of tool calls, results, and any screenshots, not just a text summary.
+
+A `/task` call can block for minutes with no output until it finishes. Poll `/sessions/:program/status` from another terminal in the meantime — it's an in-memory lookup on the daemon, never touches the browser, so it's safe to call as often as you like without racing or slowing down the running task. Returns `{active: true, tool, kind, seq, secondsAgo}` for the most recent tool call/result the task has posted, or `{active: false}` if nothing recent (only `/task` posts steps — `/act`, `/login`, `/signup` always show `active: false`, which doesn't mean they're stuck).
 
 Both accept `close_after: true` to close the Chrome window once the call finishes — this kills the Chrome process itself (not just a tab), the same thing `DELETE /sessions/:program` does. The profile is kept, so the next call for that program starts fresh but still logged in. The extension's own `tabs_close` tool can only close tabs it opened itself; it has no way to close its own host window (asking the model to "close the browser" in a prompt does nothing — it isn't a tool it has), which is why this is a daemon-side option rather than something you can ask the model to do. The response gets a `closed: true/false` field added whenever `close_after` was set, so you don't have to watch the screen to confirm it worked.
 
@@ -172,6 +175,8 @@ jugaad export --program acme_h1
 
 jugaad act --program acme_h1 --tool navigate --args '{"url": "https://acme.example.com/account"}'
 jugaad task --program acme_h1 --prompt "go to the checkout page and list every request it makes" --close-after
+# from another terminal, while the above is still running:
+jugaad status --program acme_h1
 
 jugaad sessions
 jugaad session --program acme_h1

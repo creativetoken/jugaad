@@ -86,8 +86,8 @@ async function runTask(id: string, prompt: string, session: string, send: (msg: 
       prompt,
       {
         onText: (t) => { finalText = t; steps.push({ type: "text", text: t }); },
-        onToolCall: (n, a) => steps.push({ type: "tool_call", tool: n, args: a }),
-        onToolResult: (n, r) => steps.push({ type: "tool_result", tool: n, result: r }),
+        onToolCall: (n, a) => { steps.push({ type: "tool_call", tool: n, args: a }); send({ type: "step", kind: "tool_call", tool: n }); },
+        onToolResult: (n, r) => { steps.push({ type: "tool_result", tool: n, result: r }); send({ type: "step", kind: "tool_result", tool: n }); },
       },
       ui,
       vision,

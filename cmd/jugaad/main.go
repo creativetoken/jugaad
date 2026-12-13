@@ -50,6 +50,8 @@ func main() {
 		cmdSessions(args)
 	case "session":
 		cmdSession(args)
+	case "status":
+		cmdStatus(args)
 	case "stop":
 		cmdStop(args)
 	case "-h", "--help", "help":
@@ -73,6 +75,7 @@ Usage:
   jugaad task    --program NAME --prompt "natural language instruction" [--close-after]
   jugaad sessions
   jugaad session --program NAME
+  jugaad status  --program NAME
   jugaad stop    --program NAME [--purge]
 
 Global, via flag or env:
@@ -249,6 +252,19 @@ func cmdSession(args []string) {
 	fs.Parse(args)
 	requireAll(fs, map[string]string{"program": *program})
 	get("/sessions/" + *program)
+}
+
+// cmdStatus polls GET /sessions/{program}/status — safe to run repeatedly from another terminal
+// while a long "jugaad task" call for the same program is still blocked, since it's an in-memory
+// lookup on the daemon and never touches the browser. Only /task posts steps; /act and /login don't,
+// so "active": false there just means no task has posted one recently, not that nothing is happening.
+func cmdStatus(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	commonFlags(fs)
+	program := fs.String("program", "", "program/profile name (required)")
+	fs.Parse(args)
+	requireAll(fs, map[string]string{"program": *program})
+	get("/sessions/" + *program + "/status")
 }
 
 func cmdStop(args []string) {
