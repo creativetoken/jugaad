@@ -443,6 +443,11 @@ func meta(text string) string {
 	return text
 }
 
+// loginTimeout is longer than jobTimeout: finding the entry point and the form can take several
+// model/vision round-trips on a site with no accessible-name hints (unlabeled icon-only triggers),
+// each with its own network latency, plus page-settle waits between retries.
+const loginTimeout = 3 * time.Minute
+
 func runLogin(s *session, body map[string]interface{}) map[string]interface{} {
 	args := map[string]interface{}{}
 	for _, k := range []string{"url", "username", "password", "totp_secret", "email_otp", "sms_otp", "scope", "success_url_pattern", "success_text", "session_id"} {
@@ -450,7 +455,7 @@ func runLogin(s *session, body map[string]interface{}) map[string]interface{} {
 			args[k] = v
 		}
 	}
-	r, err := sendJob(s, "auth_login", args)
+	r, err := sendMessage(s, map[string]interface{}{"type": "job", "tool": "auth_login", "args": args}, loginTimeout)
 	if err != nil {
 		return map[string]interface{}{"error": err.Error()}
 	}
